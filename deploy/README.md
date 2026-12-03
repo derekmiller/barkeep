@@ -625,3 +625,96 @@ this host; that is the trade for not running a model yourself.
 | `No services to build` | `build` ran without `--profile ingest`; Compose skips profile-gated services |
 | Metabase AI: `host … is on a network Metabase is not allowed to connect to` | `MB_LLM_ALLOWED_NETWORKS=allow-private` in `.env`, then `up -d metabase` to recreate (not `restart`) |
 | Weeks doubled under two venues | `BARKEEP_VENUE_ALIASES` missing from the host `.env` |
+
+## 11. Dependency updates
+
+Pinned versions are bumped by pull request, not by a program on the host.
+Renovate runs as a GitHub Action (`.github/workflows/renovate.yml`) — here and in
+[`derekmiller/homelab`](https://github.com/derekmiller/homelab) — and opens a PR
+against `renovate.json`'s rules; you merge it. There is no update daemon on
+`roadkill`, nothing has write access to the Docker socket, and no third-party app
+is installed on either repository.
+
+The workflow runs **hourly** on purpose: the cron decides how often Renovate
+looks, while the schedule inside `renovate.json` is the real gate. It
+authenticates with `RENOVATE_TOKEN`, a fine-grained token scoped to this
+repository with `contents: write`, `pull_requests: write`, and `issues: write`
+(the last is for the Dependency Dashboard). The default `GITHUB_TOKEN` keeps
+read-only access.
+
+Two costs of running on Actions:
+
+- A scheduled workflow is **disabled after 60 days without repository activity**.
+  If PRs stop, run `gh workflow list --all` before suspecting the configuration.
+- **This repo has no CI.** A dependency PR is verified by hand: `pytest` for the
+  Python dependencies, and the §9 upgrade steps for an image tag. Nothing merges
+  itself for exactly that reason.
+
+It manages:
+
+| File | What |
+|---|---|
+| `compose.yaml` | `postgres:16`, `metabase/metabase:v0.65.6.3` |
+| `pyproject.toml` | `psycopg[binary]`, `pytest`, `setuptools` |
+
+The `build: .` services have no image tag, so they are ignored — that is
+correct, and they are rebuilt by the upgrade steps in §9, not by Renovate.
+
+**A merged PR is not a deployment.** Nothing restarts. The host still does
+`git pull` and `up -d` as in §9, which is the whole reason this is safe for
+Metabase: its PR carries a `needs-backup` label and §9's backup-then-upgrade
+sequence still applies.
+
+### Deliberate exceptions
+
+- **Postgres majors are disabled** in `renovate.json`. `16` -> `17` is a
+  `pg_upgrade`, not a tag change. Minor and patch updates within `16` still
+  arrive as PRs.
+- **Metabase** is never auto-merged: `automerge` is off everywhere, and it has
+  to stay off for Metabase in particular, because it migrates its application
+  database in place and refuses to start against a newer schema.
+- **`requires-python`** is left alone; it is a supported-versions floor, not a
+  dependency.
+
+### Urgent security updates
+
+There are two lanes. Routine bumps wait for the weekend schedule; anything that
+looks like a vulnerability does not.
+
+```jsonc
+"vulnerabilityAlerts": { "schedule": ["at any time"], "minimumReleaseAge": null }
+```
+
+That block is event-driven, not schedule-driven: Renovate reads GitHub's advisory
+database and opens a `security`-labelled PR as soon as a release that fixes a
+known vulnerability exists. `minimumReleaseAge: null` matters — without it the
+urgent PR waits out the same multi-day stability window as a routine bump, which
+defeats the point.
+
+Two caveats, both real:
+
+- **Dependabot alerts must be enabled** on this repo (Settings → Code security).
+  Renovate uses them as its advisory feed; the feature does nothing until they
+  are on.
+- **Coverage is per-ecosystem, not per-image.** The Python dependencies
+  (`psycopg`, `pytest`, `setuptools`) are well covered. Advisory data for a
+  pinned container tag like `metabase/metabase:v0.65.6.3` is thin, so treat
+  silence there as "no advisory found", never as "known safe". Metabase and
+  Postgres are upgraded on their own schedule regardless — see §9 and the
+  postgres rule above.
+
+A security PR still gets reviewed and merged by hand, and merging still does not
+deploy. The urgent lane shortens *detection*, not the decision.
+
+### When no PRs appear
+
+- Check the Dependency Dashboard issue before anything else: it lists what
+  Renovate found, what it skipped, and why.
+- A tag Renovate cannot order (Metabase's four-part `v0.65.6.3`) may be reported
+  as "unsupported" rather than bumped. That is a detection failure, not "up to
+  date" — read the dashboard rather than trusting silence.
+- Registry lookups are anonymous, so Docker Hub can rate-limit them. If PRs stop
+  across the board, that is the first suspect.
+
+Renovate compares tags, not digests. If you care that a tag was re-pushed under
+the same name, that needs digest updates turned on explicitly; today it is off.
