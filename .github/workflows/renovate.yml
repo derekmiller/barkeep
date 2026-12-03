@@ -1,0 +1,48 @@
+name: renovate
+
+# Renovate runs here rather than as a hosted app installed on the repository:
+# no third party holds a GitHub App, and the only credential is a token you
+# scope to this repo yourself.
+#
+# Hourly on purpose. This cron decides how often Renovate *looks*; the schedule
+# inside renovate.json decides when it may open a PR. A weekly cron here would
+# silence the urgent lane used for vulnerability alerts.
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+# The default GITHUB_TOKEN is not used for anything that writes: Renovate
+# authenticates with RENOVATE_TOKEN. Read-only here keeps checkout working
+# without handing the workflow more than it needs.
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      # Pinned to a commit, not a version tag: a floating tag in a workflow that
+      # holds a write token is the supply chain this repository is trying to
+      # avoid. Bump the comment and the sha together.
+      - uses: renovatebot/github-action@6ade2f452bcca36cb9f578a9ca21cb1f16894fa5 # v48.0.1
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+          configurationFile: renovate.json
+        env:
+          LOG_LEVEL: info
+          # v48 no longer infers the repository from the checkout: without this
+          # the run exits 0 having processed nothing ("No repositories found").
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          # The default is renovate@whitesourcesoftware.com, an account owned by
+          # Mend. Commits are attributed here instead; they still show as
+          # Unverified without GPG signing.
+          RENOVATE_GIT_AUTHOR: "Derek Miller <derekmiller@gmail.com>"
