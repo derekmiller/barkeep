@@ -43,6 +43,9 @@ jobs:
           # the run exits 0 having processed nothing ("No repositories found").
           RENOVATE_REPOSITORIES: ${{ github.repository }}
           # The default is renovate@whitesourcesoftware.com, an account owned by
-          # Mend. Commits are attributed here instead; they still show as
-          # Unverified without GPG signing.
-          RENOVATE_GIT_AUTHOR: "Derek Miller <derekmiller@gmail.com>"
+          # Mend. Commits are attributed to the repository owner instead, using
+          # the ID-based noreply address this account already commits with: the
+          # account keeps its email private, and a real address here would
+          # publish it permanently in the commit. Attribution is identical; the
+          # "Unverified" badge is about GPG signing, not identity.
+          RENOVATE_GIT_AUTHOR: "Derek Miller <8096201+derekmiller@users.noreply.github.com>"
