@@ -13,6 +13,11 @@
   },
   "packageRules": [
     {
+      "description": "GitHub Action versions are bumped by hand: editing .github/workflows needs the Workflows permission on RENOVATE_TOKEN, and an hourly robot should not hold a permission that can rewrite CI.",
+      "matchManagers": ["github-actions"],
+      "enabled": false
+    },
+    {
       "description": "A Postgres major version is a pg_upgrade, not a tag bump. See deploy/README.md.",
       "matchDatasources": ["docker"],
       "matchPackageNames": ["postgres"],
