@@ -657,6 +657,12 @@ It manages:
 | `compose.yaml` | `postgres:16`, `metabase/metabase:v0.65.6.3` |
 | `pyproject.toml` | `psycopg[binary]`, `pytest`, `setuptools` |
 
+GitHub Action versions are **not** managed. Bumping one means editing
+`.github/workflows`, which needs the Workflows permission on `RENOVATE_TOKEN` —
+a permission an hourly job should not hold, because it can rewrite CI. The
+dashboard lists those updates as ignored; bump them by hand, keeping the
+commit-sha pin in `renovate.yml` rather than switching it to a tag.
+
 The `build: .` services have no image tag, so they are ignored — that is
 correct, and they are rebuilt by the upgrade steps in §9, not by Renovate.
 
