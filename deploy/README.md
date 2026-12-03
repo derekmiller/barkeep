@@ -655,6 +655,7 @@ It manages:
 | File | What |
 |---|---|
 | `compose.yaml` | `postgres:16`, `metabase/metabase:v0.65.6.3` |
+| `Dockerfile` | `python:3.12-slim` |
 | `pyproject.toml` | `psycopg[binary]`, `pytest`, `setuptools` |
 
 GitHub Action versions are **not** managed. Bumping one means editing
@@ -676,6 +677,11 @@ sequence still applies.
 - **Postgres majors are disabled** in `renovate.json`. `16` -> `17` is a
   `pg_upgrade`, not a tag change. Minor and patch updates within `16` still
   arrive as PRs.
+- **The Python base image is held on 3.12** — minor and major bumps are
+  disabled, patch updates still arrive. `3.12` -> `3.15` counts as a *minor* by
+  Renovate's rules, so a majors-only rule would have let it through. Moving the
+  interpreter means rebuilding the image and re-checking `psycopg`'s binary
+  wheels; do it as a deliberate edit, then run the suite.
 - **Metabase** is never auto-merged: `automerge` is off everywhere, and it has
   to stay off for Metabase in particular, because it migrates its application
   database in place and refuses to start against a newer schema.

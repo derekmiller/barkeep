@@ -8,8 +8,7 @@
     "enabled": true,
     "labels": ["security"],
     "schedule": ["at any time"],
-    "minimumReleaseAge": null,
-    "prPriority": 10
+    "minimumReleaseAge": null
   },
   "packageRules": [
     {
@@ -22,6 +21,13 @@
       "matchDatasources": ["docker"],
       "matchPackageNames": ["postgres"],
       "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "The Python base image is the interpreter the loader runs under, and psycopg ships binary wheels per version. 3.12 -> 3.15 is a minor by Renovate's rules, so majors-only would not catch it.",
+      "matchDatasources": ["docker", "dockerfile"],
+      "matchPackageNames": ["python"],
+      "matchUpdateTypes": ["minor", "major"],
       "enabled": false
     },
     {
