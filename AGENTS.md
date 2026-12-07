@@ -697,7 +697,8 @@ Deployment target is an always-on Linux host running Docker Compose.
   permit loopback. Changing it requires recreating the container, since it is
   read from the environment at start.
 - `compose.dev.yaml` is a workstation override that publishes Postgres for
-  host-run tools and tests. Production uses `compose.yaml` alone.
+  host-run tools and tests. Production layers `deploy/compose.lan.yaml` on top
+  of `compose.yaml`, as described next.
 - `deploy/compose.lan.yaml` is the production override for a host with a reverse
   proxy: it attaches `metabase` to the external `edge` Docker network so a proxy
   in another Compose project can reach `metabase:3000`. It publishes nothing new;
@@ -708,6 +709,13 @@ Deployment target is an always-on Linux host running Docker Compose.
   version and run as its own Compose project, never a service in `compose.yaml`.
   This package names the `edge` network and nothing else: no Caddyfile, no proxy
   Compose file, no edge files. A change there must not require a change here.
+- `scripts/compose.sh` is the production entry point. It runs
+  `docker compose -f compose.yaml -f deploy/compose.lan.yaml`, cd's to the
+  checkout so it works from any directory, and passes arguments and exit status
+  through unchanged. `barkeep-ingest.service` calls it directly and
+  `scripts/backup.sh` goes through it, so "the production stack" is defined
+  once. Workstation commands keep naming `compose.yaml` and `compose.dev.yaml`
+  explicitly: there is no `edge` network on a laptop.
 - `ingest` runs migrations then one poll pass and exits. Trigger it daily from a
   host timer; `deploy/barkeep-ingest.service` and `.timer` are samples. Do not
   add an in-container sleep loop.

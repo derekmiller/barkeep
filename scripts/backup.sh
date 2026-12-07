@@ -14,8 +14,8 @@
 #   BARKEEP_BACKUP_DATABASE  database name                    (barkeep)
 #   BARKEEP_BACKUP_REMOTE    rsync target, e.g. user@mac:/vol/barkeep
 #
-# The dump is taken with `docker compose exec` against the running container, so
-# it needs no credentials on the host and no published port.
+# The dump is taken with `scripts/compose.sh exec` against the running
+# container, so it needs no credentials on the host and no published port.
 #
 set -euo pipefail
 
@@ -39,7 +39,12 @@ fail() {
 
 # pg_dump first writes the schema, so a bad DSN or a stopped container fails
 # here rather than producing a plausible-looking empty dump.
-if ! docker compose exec -T db pg_dump -U "${POSTGRES_USER:-barkeep}" \
+#
+# Through the wrapper, like every other production command. The dump targets
+# `db`, which the LAN override does not change, so this would work either way —
+# but resolving the stack one way everywhere means a future change to what
+# "production" layers cannot leave this script behind.
+if ! "$repo_dir/scripts/compose.sh" exec -T db pg_dump -U "${POSTGRES_USER:-barkeep}" \
     -d "$database" | gzip -9 >"$target"; then
     fail "pg_dump or gzip returned nonzero"
 fi

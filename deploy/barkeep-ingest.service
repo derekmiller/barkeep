@@ -24,7 +24,11 @@ Environment=COMPOSE_PROJECT_NAME=barkeep
 # through env with an explicit search path (distros and snap disagree on where
 # it lives).
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
-ExecStart=/usr/bin/env docker compose --profile ingest run --rm ingest
+# Go through the wrapper so this unit and the documented commands resolve the
+# same stack: compose.yaml plus the LAN override that attaches metabase to the
+# `edge` network. This unit never touches metabase, but one definition of "the
+# production stack" is cheaper to keep correct than two.
+ExecStart=/opt/barkeep/scripts/compose.sh --profile ingest run --rm ingest
 
 # Transient network or registry failures are worth retrying; the poller exits 1
 # for both a failed attachment and an unreachable host, and is idempotent via
