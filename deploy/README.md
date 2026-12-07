@@ -4,7 +4,7 @@ Two environments share one image:
 
 | | Workstation (macOS) | Production (Linux host `roadkill`) |
 |---|---|---|
-| Compose files | `compose.yaml` + `compose.dev.yaml` | `compose.yaml` + `deploy/compose.lan.yaml` |
+| Compose files | `compose.yaml` + `compose.dev.yaml` | `compose.yaml` + `deploy/compose.lan.yaml`, via `./scripts/compose.sh` |
 | Postgres port | published on `127.0.0.1:5432` | not published |
 | Metabase | `127.0.0.1:3000`, reached directly | `127.0.0.1:3000`, reached through Caddy |
 | Ingest | `run --rm ingest` by hand | `barkeep-ingest.timer` |
@@ -206,7 +206,7 @@ sudo chmod 400 secrets/imap_password
 Prove it with the reader production actually uses, not with `sudo cat`:
 
 ```bash
-docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest \
+./scripts/compose.sh --profile ingest \
   run --rm --entrypoint sh ingest -c 'wc -c < /run/secrets/imap_password'
 ```
 
@@ -217,9 +217,17 @@ Build and start. The `edge` network is created once and survives `down`:
 
 ```bash
 sudo -u barkeep docker network create edge 2>/dev/null || true
-docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest build
-docker compose -f compose.yaml -f deploy/compose.lan.yaml up -d
+./scripts/compose.sh --profile ingest build
+./scripts/compose.sh up -d
 ```
+
+`./scripts/compose.sh` is a thin wrapper around
+`docker compose -f compose.yaml -f deploy/compose.lan.yaml`. Use it for every
+production command: the override is what attaches `metabase` to the `edge`
+network, and a command that omits it renders a different `metabase` service, so
+anything that recreates the container takes it off the network Caddy reaches it
+through. The wrapper cds to the checkout, so it works from any directory, and
+the explicit two-flag form still works and means the same thing.
 
 `--profile ingest` is required for `build`: `migrate`, `ingest`, and `backfill`
 sit behind that profile, and Compose only acts on active services, so without it
@@ -232,12 +240,12 @@ containers; they are one-shot jobs driven by `run --rm` or the timers.
 Check:
 
 ```bash
-docker compose ps                                  # db healthy, metabase up
+./scripts/compose.sh ps                     # db healthy, metabase up
 curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/health
 ```
 
 Expect `200`. Metabase's first start runs its own migrations and takes a minute;
-`docker compose logs -f metabase` shows `Metabase Initialization COMPLETE`.
+`./scripts/compose.sh logs -f metabase` shows `Metabase Initialization COMPLETE`.
 
 ## 4. Load the history
 
@@ -265,7 +273,7 @@ traverse the directory.
 Then, on the host:
 
 ```bash
-docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest run --rm backfill
+./scripts/compose.sh --profile ingest run --rm backfill
 ```
 
 The compose service applies migrations, then loads every CSV. Expect a run of
@@ -274,7 +282,7 @@ The compose service applies migrations, then loads every CSV. Expect a run of
 Verify against the known history:
 
 ```bash
-docker compose exec -T db psql -U barkeep -d barkeep -c "
+./scripts/compose.sh exec -T db psql -U barkeep -d barkeep -c "
   SELECT (SELECT count(*) FROM core.report)         AS reports,
          (SELECT count(*) FROM core.sales_row)      AS rows,
          (SELECT count(*) FROM core.report_summary) AS summaries,
@@ -287,7 +295,7 @@ are contiguous and that no row breaks the arithmetic identity (both should
 return zero rows):
 
 ```bash
-docker compose exec -T db psql -U barkeep -d barkeep -c "
+./scripts/compose.sh exec -T db psql -U barkeep -d barkeep -c "
   SELECT count(*) AS gaps FROM (
     SELECT period_start,
            lag(period_end) OVER (ORDER BY period_start) AS prev_end
@@ -295,7 +303,7 @@ docker compose exec -T db psql -U barkeep -d barkeep -c "
   ) t
   WHERE prev_end IS NOT NULL AND period_start <> prev_end + 1"
 
-docker compose exec -T db psql -U barkeep -d barkeep -c "
+./scripts/compose.sh exec -T db psql -U barkeep -d barkeep -c "
   SELECT count(*) FROM core.sales_row
   WHERE gross_sales - item_discounts - bill_discounts <> net_sales"
 ```
@@ -437,12 +445,12 @@ backup:
 
 ```bash
 DUMP=$(sudo ls -1t /var/lib/barkeep-backup/*.sql.gz | head -1)
-docker compose exec -T db psql -U barkeep -d postgres \
+./scripts/compose.sh exec -T db psql -U barkeep -d postgres \
   -c 'DROP DATABASE IF EXISTS restore_test' -c 'CREATE DATABASE restore_test'
-sudo zcat "$DUMP" | docker compose exec -T db psql -q -U barkeep -d restore_test
-docker compose exec -T db psql -U barkeep -d restore_test -c \
+sudo zcat "$DUMP" | ./scripts/compose.sh exec -T db psql -q -U barkeep -d restore_test
+./scripts/compose.sh exec -T db psql -U barkeep -d restore_test -c \
   'SELECT count(*) AS reports FROM core.report'
-docker compose exec -T db psql -U barkeep -d postgres -c 'DROP DATABASE restore_test'
+./scripts/compose.sh exec -T db psql -U barkeep -d postgres -c 'DROP DATABASE restore_test'
 ```
 
 Expect `114`, or one higher once the timer has loaded a week the corpus did not
@@ -469,12 +477,12 @@ as an archive; do not point its Metabase at production.
 
 | Task | Command |
 |---|---|
-| Poll now | `docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest run --rm ingest` |
+| Poll now | `./scripts/compose.sh --profile ingest run --rm ingest` |
 | Back up now | `sudo systemctl start barkeep-backup` |
 | Logs for the timer | `journalctl -u barkeep-ingest --since yesterday` |
-| Query the database | `docker compose exec db psql -U barkeep -d barkeep` |
+| Query the database | `./scripts/compose.sh exec db psql -U barkeep -d barkeep` |
 | Upgrade the code | see [Upgrading](#upgrading) |
-| Apply new migrations | `docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest run --rm migrate` |
+| Apply new migrations | `./scripts/compose.sh --profile ingest run --rm migrate` |
 | Edge proxy changes | `cd /opt/homelab/hosts/roadkill && docker compose up -d` |
 
 ### Upgrading
@@ -482,8 +490,8 @@ as an archive; do not point its Metabase at production.
 ```bash
 cd /opt/barkeep
 git pull
-docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest build
-docker compose -f compose.yaml -f deploy/compose.lan.yaml up -d
+./scripts/compose.sh --profile ingest build
+./scripts/compose.sh up -d
 ```
 
 Not `up -d --build`: the profile-gated services would be skipped, and the timers
@@ -492,12 +500,22 @@ would keep running the previous image while `git log` says otherwise.
 Schema changes apply on the next ingest or backfill run. To apply them now:
 
 ```bash
-docker compose -f compose.yaml -f deploy/compose.lan.yaml --profile ingest run --rm migrate
+./scripts/compose.sh --profile ingest run --rm migrate
 ```
 
-Both `-f` files matter on every command, including `run`: omitting
-`deploy/compose.lan.yaml` makes Compose resolve a different config for `db` and
-can recreate it without the network the proxy expects.
+Both files matter on every command that can recreate a container, including
+`run`: omitting `deploy/compose.lan.yaml` renders `metabase` without the `edge`
+network, so any command that recreates it puts it somewhere Caddy cannot reach
+and the next request is a `502`. `db` is identical either way and is never on
+`edge` — only `metabase` changes. `./scripts/compose.sh` supplies both files so
+this cannot be got wrong by hand; check with:
+
+```bash
+./scripts/compose.sh config | sed -n '/^  metabase:/,/^  [a-z]/p' | grep -c 'edge: null'
+```
+
+`1` means attached, `0` means Metabase is off `edge` and Caddy will answer
+`502`.
 
 ### Upgrading Metabase
 
@@ -523,9 +541,9 @@ that started from `latest` may already be ahead of an older pin; check before
 editing anything. Then change the `image:` tag, and:
 
 ```bash
-docker compose -f compose.yaml -f deploy/compose.lan.yaml pull metabase
-docker compose -f compose.yaml -f deploy/compose.lan.yaml up -d metabase
-docker compose -f compose.yaml -f deploy/compose.lan.yaml logs -f metabase
+./scripts/compose.sh pull metabase
+./scripts/compose.sh up -d metabase
+./scripts/compose.sh logs -f metabase
 ```
 
 Wait for `Metabase Initialization COMPLETE`. The first start after a version
@@ -550,8 +568,8 @@ then recreate — the variable is read from the environment at start, so
 `restart` does not apply it:
 
 ```bash
-docker compose -f compose.yaml -f deploy/compose.lan.yaml up -d metabase
-docker compose -f compose.yaml -f deploy/compose.lan.yaml exec -T metabase \
+./scripts/compose.sh up -d metabase
+./scripts/compose.sh exec -T metabase \
   printenv MB_LLM_ALLOWED_NETWORKS
 ```
 
@@ -616,7 +634,7 @@ this host; that is the trade for not running a model yourself.
 | IMAP `[AUTHENTICATIONFAILED]` | the app password is not exactly 16 bytes: `sudo stat -c '%s bytes' secrets/imap_password` catches a trailing newline (17) or Google's grouped display with spaces (19) |
 | Ingest prints `note: no report mail matched` | the label is empty or the Gmail filter is not applying it; check the filter, and check Spam — filters skip spam unless the filter says otherwise |
 | Ingest prints `warning: newest loaded report ended N days ago` | mail is arriving somewhere the poller does not look: wrong label, wrong mailbox, or `IMAP_SENDER` no longer matching |
-| `502` from Caddy | Metabase not on `edge`: start with `deploy/compose.lan.yaml` |
+| `502` from Caddy | Metabase not on `edge`: restart with `./scripts/compose.sh up -d`, then run the check in §9 before blaming Caddy |
 | Certificate warning in the browser | Caddy's root CA not installed on that device (step 5) |
 | `no such host` for `barkeep.roadkill.lan` | Pi-hole record missing, or the client caches the old answer |
 | Timer never fires | `systemctl list-timers barkeep-ingest.timer`; blank `NEXT` means not enabled |
