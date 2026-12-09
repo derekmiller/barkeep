@@ -497,6 +497,14 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
   network for a reverse proxy in another Compose project. It publishes nothing
   new; loopback stays for SSH tunnels. The proxy and the related inference proxy
   live in `derekmiller/homelab`, not here.
+- `scripts/compose.sh` is the production entry point. It runs
+  `docker compose -f compose.yaml -f compose.metabase.yaml
+  -f deploy/compose.metabase.lan.yaml`, cds to the checkout so it works from any
+  directory, and passes arguments and exit status through unchanged.
+  `barkeep-ingest.service` calls it directly and `scripts/backup.sh` goes
+  through it, so "the production stack" is defined once. Workstation commands
+  keep naming `compose.yaml` and `compose.dev.yaml` explicitly: there is no
+  `edge` network on a laptop.
 - `ingest` runs migrations then one poll pass and exits; trigger daily from a
   host timer (`deploy/barkeep-ingest.service`/`.timer`). No in-container loop.
 - `scripts/backup.sh` dumps only the `barkeep` database, verifies the gzip and
