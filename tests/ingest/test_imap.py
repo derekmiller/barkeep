@@ -71,7 +71,7 @@ def _config(**overrides) -> ImapConfig:
         "password": "secret",
         "mailbox": "SalesReports",
         "sender": "reports@touchbistro.com",
-        "subject": "SalesByMenuItem",
+        "subject": "DetailedSales",
         "since_days": 21,
     }
     values.update(overrides)
@@ -89,13 +89,13 @@ def _raw_email_without_report() -> bytes:
 def _raw_email_with_report(from_addr: str = "reports@touchbistro.com") -> bytes:
     message = EmailMessage()
     message["From"] = from_addr
-    message["Subject"] = "SalesByMenuItem"
+    message["Subject"] = "DetailedSales"
     message.set_content("Attached.")
     message.add_attachment(
         b"Menu Item\n",
         maintype="text",
         subtype="csv",
-        filename="Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv",
+        filename="Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv",
     )
     return message.as_bytes()
 
@@ -206,7 +206,7 @@ def test_run_once_searches_without_read_state(fake_imap) -> None:
             "FROM",
             '"reports@touchbistro.com"',
             "SUBJECT",
-            '"SalesByMenuItem"',
+            '"DetailedSales"',
             "SINCE",
             "25-Oct-2026",
         ),
@@ -369,16 +369,17 @@ def test_main_warns_when_the_newest_report_is_stale(monkeypatch, capsys) -> None
     assert imap.main() is None
 
     err = capsys.readouterr().err
-    assert "newest loaded report ended 20 days ago" in err
+    assert "newest loaded report is 20 days old" in err
 
 
-def test_newest_report_age_counts_from_the_newest_period_end() -> None:
+def test_newest_report_age_counts_from_the_newest_business_date() -> None:
     class Result:
         def fetchone(self):
             return (date(2026, 11, 14),)
 
     class Connection:
         def execute(self, sql):
+            assert "business_date" in sql
             return Result()
 
     assert imap._newest_report_age(Connection(), today=date(2026, 11, 24)) == 10

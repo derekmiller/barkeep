@@ -1,8 +1,9 @@
-# LAN deployment override: puts Metabase behind a reverse proxy that runs as a
-# separate Compose project.
+# LAN deployment override for the optional Metabase stack: puts Metabase behind
+# a reverse proxy that runs as a separate Compose project.
 #
 #   docker network create edge                       # once, on the host
-#   docker compose -f compose.yaml -f deploy/compose.lan.yaml up -d
+#   docker compose -f compose.yaml -f compose.metabase.yaml \
+#     -f deploy/compose.metabase.lan.yaml up -d
 #
 # The `edge` network is external so it survives `docker compose down`, and so
 # other services on the same host can join it without knowing about this repo.

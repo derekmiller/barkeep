@@ -6,6 +6,8 @@ from email import message_from_bytes
 from email.header import decode_header
 from email.utils import parseaddr
 
+from barkeep.parser import is_report_filename
+
 
 def _decode_filename(value: str) -> str:
     parts = decode_header(value)
@@ -18,9 +20,9 @@ def _decode_filename(value: str) -> str:
     return "".join(decoded)
 
 
-def is_sales_report(filename: str) -> bool:
-    """Return whether ``filename`` looks like a SalesByMenuItem CSV export."""
-    return filename.lower().endswith(".csv") and "salesbymenuitem" in filename.lower()
+def is_report_attachment(filename: str) -> bool:
+    """Return whether ``filename`` looks like a daily detailed-sales export."""
+    return is_report_filename(filename)
 
 
 def sender_matches(raw_email: bytes, expected: str) -> bool:
@@ -44,7 +46,7 @@ def sender_matches(raw_email: bytes, expected: str) -> bool:
 
 
 def extract_csv_attachments(raw_email: bytes) -> list[tuple[str, bytes]]:
-    """Return ``(filename, payload)`` for each SalesByMenuItem CSV attachment."""
+    """Return ``(filename, payload)`` for each daily report CSV attachment."""
     message = message_from_bytes(raw_email)
     attachments: list[tuple[str, bytes]] = []
 
@@ -55,7 +57,7 @@ def extract_csv_attachments(raw_email: bytes) -> list[tuple[str, bytes]]:
         if not raw_filename:
             continue
         filename = _decode_filename(raw_filename)
-        if not is_sales_report(filename):
+        if not is_report_attachment(filename):
             continue
         payload = part.get_payload(decode=True)
         if isinstance(payload, bytes):

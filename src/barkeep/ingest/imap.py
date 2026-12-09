@@ -288,23 +288,23 @@ def run_once(
     return results
 
 
-#: Warn when the newest loaded week ended longer ago than this. Reports arrive
-#: within a few days of the week closing, so a fortnight of silence means mail
+#: Warn when the newest loaded report is older than this. Daily reports arrive
+#: within a day or two of the business date, so a few days of silence means mail
 #: is not being found — a label that did not apply, a changed sender — rather
 #: than a quiet bar.
-_STALE_AFTER_DAYS = 10
+_STALE_AFTER_DAYS = 3
 
 
 def _newest_report_age(
     conn: psycopg.Connection, *, today: date | None = None
 ) -> int | None:
-    """Return days since the newest loaded period ended, or ``None``.
+    """Return days since the newest loaded business date, or ``None``.
 
     ``None`` means the question could not be answered — an empty database or a
     connection that no longer works. Callers treat it as unknown, never fresh.
     """
     try:
-        row = conn.execute("SELECT max(period_end) FROM core.report").fetchone()
+        row = conn.execute("SELECT max(business_date) FROM core.report").fetchone()
     except Exception:  # noqa: BLE001 - reporting must not mask the real error
         return None
     if row is None or row[0] is None:
@@ -335,7 +335,7 @@ def main() -> None:
         )
     if age is not None and age > _STALE_AFTER_DAYS:
         print(
-            f"warning: newest loaded report ended {age} days ago; "
+            f"warning: newest loaded report is {age} days old; "
             "check the mailbox, the label, and IMAP_SENDER",
             file=sys.stderr,
         )

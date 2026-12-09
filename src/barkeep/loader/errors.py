@@ -22,12 +22,10 @@ class ReportRejected(LoaderError):
         message: str,
         *,
         venue: str,
-        period_start: date,
-        period_end: date,
+        business_date: date,
         content_sha256: str | None = None,
     ) -> None:
         super().__init__(message)
         self.venue = venue
-        self.period_start = period_start
-        self.period_end = period_end
+        self.business_date = business_date
         self.content_sha256 = content_sha256

@@ -1,0 +1,8 @@
+Sales Category,Menu Group,Menu Group ID,Menu Item,Short Name (Menu item),Menu Item ID,UPC,Quantity,Course Number,Default Course Number,Order Item ID,Is Menu Item Modifier,Text Modifier Amount,Pre-tax Amount,Total Amount,Item Discounts,Bill Discounts,Is Voided,Base Price,Actual Cost,Paid Time,Sent Time,Order ID,Bill Number,Total Tax,Server,Table Name,Party Name,Section Name,Order Type
+Alcohol,Wines,g-wines,House Red Wine,,601,,1.00,0,0,F1,No,0.00,0.00,0.00,10.00,0.00,No,10.00,0.00,2026-11-18 18:00,,2001,6001,0.00,"A, Sam",,Pat,No Section,Dine-in
+Fees,Credit Card Fee,g-fee,Credit Card Fee,,999,,1.00,0,0,G2,No,0.00,1.00,1.00,0.00,0.00,No,1.00,0.00,2026-11-18 18:01,,2001,6001,0.00,"A, Sam",,Pat,No Section,Dine-in
+Alcohol,Spirits - Whiskey,g-whiskey,Old Fashioned,,602,,1.00,0,0,H3,No,0.00,9.00,9.00,0.00,0.00,Yes,9.00,0.00,2026-11-18 22:00,,2002,6002,0.00,"B, Jo",,Lee,No Section,Bar Tab
+Alcohol,Wells,g-wells,Well Vodka,,603,,2.00,0,0,I4,No,0.00,8.66,8.66,2.00,0.00,No,5.00,0.00,2026-11-19 01:15,,2002,6002,0.00,"B, Jo",,Lee,No Section,Bar Tab
+NA Drinks,"""Important"" Beers &
+Seltzers",g-important,Gamma Soda,,604,,"1,177.00",0,0,J5,No,0.00,1177.00,1177.00,0.00,0.00,No,1.00,0.00,2026-11-18 20:00,,2003,6003,0.00,"B, Jo",,Kim,No Section,Dine-in
+REPORT SUMMARY (5 entries),,,,,,,"1,182.00",,,,,0.00,"1,195.66","1,195.66",12.00,0.00,,26.00,0.00,,,,,0.00,,,,,

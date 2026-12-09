@@ -1,235 +1,247 @@
-"""Public entry point for parsing SalesByMenuItem CSV exports."""
+"""Public entry point for parsing the daily detailed-sales CSV export."""
 
 from __future__ import annotations
 
 import csv
 import io
-from dataclasses import dataclass
+import re
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from .errors import FormatError, IntegrityError, RowParseError
 from .filename import parse_filename
-from .models import ParseResult, SalesRow, SummaryRow
-from .money import parse_decimal, parse_percentage
+from .models import DailySummary, ParseResult, SaleLine
+from .money import parse_decimal
 from .normalise import normalise_key
 
-
-@dataclass(frozen=True)
-class _Layout:
-    """One accepted CSV column layout."""
-
-    name: str
-    header: tuple[str, ...]
-    columns: dict[str, int]
-    tax_columns: tuple[int, ...]
-    combined_discounts: bool = False
-
-
-_STANDARD_HEADER = (
-    "Menu Item",
+#: The exact 30-column header of the daily export.
+HEADER = (
     "Sales Category",
     "Menu Group",
-    "Menu Item Void Quantity",
-    "Voids",
-    "Menu Item Quantity",
-    "Gross Sales",
+    "Menu Group ID",
+    "Menu Item",
+    "Short Name (Menu item)",
+    "Menu Item ID",
+    "UPC",
+    "Quantity",
+    "Course Number",
+    "Default Course Number",
+    "Order Item ID",
+    "Is Menu Item Modifier",
+    "Text Modifier Amount",
+    "Pre-tax Amount",
+    "Total Amount",
     "Item Discounts",
     "Bill Discounts",
-    "Net Sales",
-    "Menu Item Quantity (Refunds)",
-    "Refund Amount (Net Sales)",
-    "Sales Percentage",
+    "Is Voided",
+    "Base Price",
+    "Actual Cost",
+    "Paid Time",
+    "Sent Time",
+    "Order ID",
+    "Bill Number",
+    "Total Tax",
+    "Server",
+    "Table Name",
+    "Party Name",
+    "Section Name",
+    "Order Type",
+)
+
+_COLUMN = {name: index for index, name in enumerate(HEADER)}
+
+_NUMERIC_COLUMNS = (
+    "Quantity",
+    "Text Modifier Amount",
+    "Pre-tax Amount",
+    "Total Amount",
+    "Item Discounts",
+    "Bill Discounts",
+    "Base Price",
+    "Actual Cost",
     "Total Tax",
 )
 
-_TAX_SPLIT_HEADER = _STANDARD_HEADER[:-1] + ("Tax 1", "Tax 2", "Tax 3")
-
-_LEGACY_HEADER = (
-    "Menu Item",
-    "Sales Category",
-    "Menu Group",
-    "Menu Item Void Quantity",
-    "Voids",
-    "Menu Item Quantity",
-    "Gross Sales",
-    "Discounts",
-    "Net Sales",
-    "Menu Item Quantity (Refunds)",
-    "Refund Amount (Net Sales)",
-    "Sales Percentage",
-    "Tax 1",
-    "Tax 2",
-    "Tax 3",
+#: Maps a model field to the summary column it totals.
+_SUMMARY_TOTALS = (
+    ("quantity", "Quantity"),
+    ("pre_tax_amount", "Pre-tax Amount"),
+    ("total_amount", "Total Amount"),
+    ("item_discounts", "Item Discounts"),
+    ("bill_discounts", "Bill Discounts"),
+    ("base_price", "Base Price"),
+    ("actual_cost", "Actual Cost"),
+    ("total_tax", "Total Tax"),
+    ("text_modifier_amount", "Text Modifier Amount"),
 )
 
-_STANDARD_COLUMNS = {
-    "void_quantity": 3,
-    "voids": 4,
-    "units": 5,
-    "gross_sales": 6,
-    "item_discounts": 7,
-    "bill_discounts": 8,
-    "net_sales": 9,
-    "refund_quantity": 10,
-    "refund_amount": 11,
-    "sales_percentage": 12,
-}
-
-_LEGACY_COLUMNS = {
-    "void_quantity": 3,
-    "voids": 4,
-    "units": 5,
-    "gross_sales": 6,
-    "discounts": 7,
-    "net_sales": 8,
-    "refund_quantity": 9,
-    "refund_amount": 10,
-    "sales_percentage": 11,
-}
-
-_LAYOUTS = (
-    _Layout(
-        name="standard",
-        header=_STANDARD_HEADER,
-        columns=_STANDARD_COLUMNS,
-        tax_columns=(13,),
-    ),
-    _Layout(
-        name="tax-split",
-        header=_TAX_SPLIT_HEADER,
-        columns=_STANDARD_COLUMNS,
-        tax_columns=(13, 14, 15),
-    ),
-    _Layout(
-        name="legacy",
-        header=_LEGACY_HEADER,
-        columns=_LEGACY_COLUMNS,
-        tax_columns=(12, 13, 14),
-        combined_discounts=True,
-    ),
-)
-
-#: The standard 14-column header (kept for callers that need one concrete list).
-HEADER = list(_STANDARD_HEADER)
-
-#: Every header accepted by :func:`parse_csv`, as tuples.
-ACCEPTED_HEADERS = tuple(layout.header for layout in _LAYOUTS)
+_ENTRIES_RE = re.compile(r"\((\d+)\s+entries?\)")
 
 
-def _find_layout(header: list[str]) -> _Layout:
-    """Return the layout matching ``header`` or raise :class:`FormatError`."""
-    for layout in _LAYOUTS:
-        if tuple(header) == layout.header:
-            return layout
-    raise FormatError(f"CSV header does not match an accepted layout: {header!r}")
+def _cell(row: list[str], name: str, line_number: int) -> str:
+    return row[_COLUMN[name]]
 
 
-def _is_summary_row(row: list[str]) -> bool:
-    """Return whether ``row`` is the trailing ``REPORT SUMMARY`` totals row."""
-    return row[0].startswith("REPORT SUMMARY") or (
-        row[1].strip() == "" and row[2].strip() == ""
+def _parse_yes_no(value: str, field: str, line_number: int) -> bool:
+    cleaned = value.strip().lower()
+    if cleaned == "yes":
+        return True
+    if cleaned == "no":
+        return False
+    raise RowParseError(
+        f"row {line_number}, {field!r}: expected 'Yes' or 'No', got {value!r}"
     )
 
 
-def _parse_row_values(
-    row: list[str], layout: _Layout, line_number: int
-) -> dict[str, Decimal]:
-    """Parse every numeric/percentage column for one row.
+def _parse_course(value: str, field: str, line_number: int) -> int | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError as exc:
+        raise RowParseError(
+            f"row {line_number}, {field!r}: expected an integer, got {value!r}"
+        ) from exc
 
-    Values not represented in the public model are still parsed so malformed
-    data is never silently ignored.
-    """
+
+def _parse_timestamp(value: str, field: str, line_number: int) -> datetime | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        return datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise RowParseError(
+            f"row {line_number}, {field!r}: expected an ISO timestamp, "
+            f"got {value!r}"
+        ) from exc
+
+
+def _parse_numeric(
+    row: list[str], line_number: int
+) -> dict[str, Decimal]:
     values: dict[str, Decimal] = {}
-    for name, index in layout.columns.items():
+    for name in _NUMERIC_COLUMNS:
         try:
-            if name == "sales_percentage":
-                parse_percentage(row[index])
-            else:
-                values[name] = parse_decimal(row[index])
+            values[name] = parse_decimal(_cell(row, name, line_number))
         except RowParseError as exc:
             raise RowParseError(f"row {line_number}, {name!r}: {exc}") from exc
-
-    for index in layout.tax_columns:
-        try:
-            parse_decimal(row[index])
-        except RowParseError as exc:
-            raise RowParseError(f"row {line_number}, tax column {index}: {exc}") from exc
-
     return values
 
 
-def _discount_values(
-    values: dict[str, Decimal], layout: _Layout
-) -> tuple[Decimal, Decimal]:
-    """Return ``(item_discounts, bill_discounts)`` for a layout."""
-    if layout.combined_discounts:
-        return values["discounts"], Decimal("0.00")
-    return values["item_discounts"], values["bill_discounts"]
+def _is_summary_row(row: list[str]) -> bool:
+    return row[0].startswith("REPORT SUMMARY")
 
 
-def _parse_sales_row(row: list[str], layout: _Layout, line_number: int) -> SalesRow:
-    """Build one :class:`SalesRow` and enforce the row arithmetic identity."""
-    item_name = row[0]
-    values = _parse_row_values(row, layout, line_number)
-    item_discounts, bill_discounts = _discount_values(values, layout)
+def _parse_sale_line(
+    row: list[str], line_number: int
+) -> SaleLine:
+    values = _parse_numeric(row, line_number)
 
-    gross_sales = values["gross_sales"]
-    net_sales = values["net_sales"]
+    item_id = _cell(row, "Menu Item ID", line_number).strip()
+    if not item_id:
+        raise RowParseError(f"row {line_number}: empty Menu Item ID")
 
-    if gross_sales - item_discounts - bill_discounts != net_sales:
-        raise IntegrityError(
-            f"row {line_number}: gross - discounts != net sales for {item_name!r}"
-        )
+    order_item_id = _cell(row, "Order Item ID", line_number).strip()
+    if not order_item_id:
+        raise RowParseError(f"row {line_number}: empty Order Item ID")
 
-    return SalesRow(
+    item_name = _cell(row, "Menu Item", line_number)
+
+    return SaleLine(
+        line_number=line_number,
+        order_item_id=order_item_id,
+        order_id=_cell(row, "Order ID", line_number).strip(),
+        bill_number=_cell(row, "Bill Number", line_number).strip(),
+        item_id=item_id,
         item_name=item_name,
         item_key=normalise_key(item_name),
-        sales_category=row[1].strip(),
-        menu_group=row[2],
-        units=values["units"],
-        gross_sales=gross_sales,
-        item_discounts=item_discounts,
-        bill_discounts=bill_discounts,
-        net_sales=net_sales,
+        short_name=_cell(row, "Short Name (Menu item)", line_number),
+        upc=_cell(row, "UPC", line_number),
+        sales_category=_cell(row, "Sales Category", line_number).strip(),
+        menu_group=_cell(row, "Menu Group", line_number),
+        menu_group_id=_cell(row, "Menu Group ID", line_number).strip(),
+        quantity=values["Quantity"],
+        pre_tax_amount=values["Pre-tax Amount"],
+        total_amount=values["Total Amount"],
+        item_discounts=values["Item Discounts"],
+        bill_discounts=values["Bill Discounts"],
+        base_price=values["Base Price"],
+        actual_cost=values["Actual Cost"],
+        total_tax=values["Total Tax"],
+        text_modifier_amount=values["Text Modifier Amount"],
+        is_modifier=_parse_yes_no(
+            _cell(row, "Is Menu Item Modifier", line_number),
+            "Is Menu Item Modifier",
+            line_number,
+        ),
+        is_voided=_parse_yes_no(
+            _cell(row, "Is Voided", line_number), "Is Voided", line_number
+        ),
+        course_number=_parse_course(
+            _cell(row, "Course Number", line_number),
+            "Course Number",
+            line_number,
+        ),
+        default_course_number=_parse_course(
+            _cell(row, "Default Course Number", line_number),
+            "Default Course Number",
+            line_number,
+        ),
+        paid_at=_parse_timestamp(
+            _cell(row, "Paid Time", line_number), "Paid Time", line_number
+        ),
+        sent_at=_parse_timestamp(
+            _cell(row, "Sent Time", line_number), "Sent Time", line_number
+        ),
+        server=_cell(row, "Server", line_number),
+        table_name=_cell(row, "Table Name", line_number),
+        party_name=_cell(row, "Party Name", line_number),
+        section_name=_cell(row, "Section Name", line_number),
+        order_type=_cell(row, "Order Type", line_number),
     )
 
 
-def _parse_summary_row(
-    row: list[str], layout: _Layout, line_number: int
-) -> SummaryRow:
-    """Build the :class:`SummaryRow` from the trailing totals row."""
-    values = _parse_row_values(row, layout, line_number)
-    item_discounts, bill_discounts = _discount_values(values, layout)
+def _parse_summary_row(row: list[str], line_number: int) -> DailySummary:
+    values = _parse_numeric(row, line_number)
+    label = row[0]
+    match = _ENTRIES_RE.search(label)
+    if match is None:
+        raise FormatError(
+            f"row {line_number}: REPORT SUMMARY row does not state an entry count"
+        )
 
-    return SummaryRow(
-        label=row[0],
-        units=values["units"],
-        gross_sales=values["gross_sales"],
-        item_discounts=item_discounts,
-        bill_discounts=bill_discounts,
-        net_sales=values["net_sales"],
+    return DailySummary(
+        label=label,
+        entries=int(match.group(1)),
+        quantity=values["Quantity"],
+        pre_tax_amount=values["Pre-tax Amount"],
+        total_amount=values["Total Amount"],
+        item_discounts=values["Item Discounts"],
+        bill_discounts=values["Bill Discounts"],
+        base_price=values["Base Price"],
+        actual_cost=values["Actual Cost"],
+        total_tax=values["Total Tax"],
+        text_modifier_amount=values["Text Modifier Amount"],
     )
 
 
-#: Columns the REPORT SUMMARY row totals. Units come first so the double-count
-#: alarm (§5.1) is the message a reader sees when several columns disagree.
-_SUMMARY_TOTALS = (
-    "units",
-    "gross_sales",
-    "item_discounts",
-    "bill_discounts",
-    "net_sales",
-)
-
-
-def _check_summary_totals(rows: list[SalesRow], summary: SummaryRow) -> None:
+def _check_summary_totals(rows: list[SaleLine], summary: DailySummary) -> None:
     """Raise :class:`IntegrityError` unless every body-row total equals the summary.
 
-    Units alone can agree while money does not — a dropped zero-unit comp row, or
-    a row counted twice alongside one missing — so every totalled column is
-    checked, not only the one that catches a doubled summary row.
+    Units alone can agree while money does not, so every totalled column is
+    checked. The entry count from the summary label is checked too: it is the
+    only thing that notices a row lost between the body and the totals when the
+    lost row happens to be zero-valued.
     """
-    for field in _SUMMARY_TOTALS:
+    if summary.entries != len(rows):
+        raise IntegrityError(
+            f"summary claims {summary.entries} entries, but {len(rows)} "
+            "body rows were parsed"
+        )
+
+    for field, column in _SUMMARY_TOTALS:
         total = sum((getattr(row, field) for row in rows), Decimal("0"))
         expected = getattr(summary, field)
         if total != expected:
@@ -238,17 +250,32 @@ def _check_summary_totals(rows: list[SalesRow], summary: SummaryRow) -> None:
             )
 
 
+def _paid_time_warnings(rows: list[SaleLine], business_date: date) -> list[str]:
+    allowed = {business_date, business_date + timedelta(days=1)}
+    outside = [
+        row
+        for row in rows
+        if row.paid_at is not None and row.paid_at.date() not in allowed
+    ]
+    if not outside:
+        return []
+    return [
+        f"{len(outside)} line(s) have Paid Time outside {business_date} "
+        f"and the following day"
+    ]
+
+
 def parse_csv(data: bytes, filename: str) -> ParseResult:
-    """Parse a SalesByMenuItem CSV export into a :class:`ParseResult`.
+    """Parse a daily detailed-sales CSV export into a :class:`ParseResult`.
 
     Pure function: the same ``data`` and ``filename`` always produce the same
     result, with no I/O, global state, or clock reads.
 
-    Three header layouts are accepted: the standard 14-column export, a
-    16-column export that splits the tax column into ``Tax 1/2/3``, and the
-    legacy 15-column export with one combined ``Discounts`` column.
+    The business date comes only from the filename. The trailing
+    ``REPORT SUMMARY (N entries)`` row is cross-checked against the body and
+    excluded from :attr:`ParseResult.rows`.
     """
-    venue, period_start, period_end = parse_filename(filename)
+    venue, business_date = parse_filename(filename)
 
     try:
         text = data.decode("utf-8")
@@ -262,27 +289,21 @@ def parse_csv(data: bytes, filename: str) -> ParseResult:
     except StopIteration as exc:
         raise FormatError("CSV is empty") from exc
 
-    layout = _find_layout(header)
-    warnings: list[str] = []
-    if layout.combined_discounts:
-        warnings.append(
-            "legacy combined-discount layout: 'Discounts' stored as "
-            "item_discounts with bill_discounts = 0.00"
-        )
+    if tuple(header) != HEADER:
+        raise FormatError(f"CSV header does not match the accepted layout: {header!r}")
 
-    rows: list[SalesRow] = []
-    summary: SummaryRow | None = None
-    seen_keys: dict[tuple[str, str, str], int] = {}
+    rows: list[SaleLine] = []
+    summary: DailySummary | None = None
+    seen_order_items: dict[str, int] = {}
 
     for line_number, raw in enumerate(reader, start=2):
         if not any(cell.strip() for cell in raw):
             # Blank padding lines (e.g. a trailing "\n\n") carry no data.
             continue
 
-        if len(raw) != len(layout.header):
+        if len(raw) != len(HEADER):
             raise RowParseError(
-                f"row {line_number}: expected {len(layout.header)} columns, "
-                f"got {len(raw)}"
+                f"row {line_number}: expected {len(HEADER)} columns, got {len(raw)}"
             )
 
         if _is_summary_row(raw):
@@ -290,30 +311,27 @@ def parse_csv(data: bytes, filename: str) -> ParseResult:
                 raise IntegrityError(
                     f"row {line_number}: more than one REPORT SUMMARY row"
                 )
-            summary = _parse_summary_row(raw, layout, line_number)
+            summary = _parse_summary_row(raw, line_number)
             continue
 
-        row = _parse_sales_row(raw, layout, line_number)
-        natural_key = (row.item_name, row.sales_category, row.menu_group)
-        first_line = seen_keys.get(natural_key)
+        row = _parse_sale_line(raw, line_number)
+        first_line = seen_order_items.get(row.order_item_id)
         if first_line is not None:
             raise IntegrityError(
-                f"row {line_number}: duplicate natural key {natural_key!r} "
-                f"(first seen on row {first_line})"
+                f"row {line_number}: duplicate Order Item ID "
+                f"{row.order_item_id!r} (first seen on row {first_line})"
             )
-        seen_keys[natural_key] = line_number
+        seen_order_items[row.order_item_id] = line_number
         rows.append(row)
 
     if summary is not None:
         _check_summary_totals(rows, summary)
 
-    days_covered = (period_end - period_start).days + 1
+    warnings = _paid_time_warnings(rows, business_date)
 
     return ParseResult(
         venue=venue,
-        period_start=period_start,
-        period_end=period_end,
-        days_covered=days_covered,
+        business_date=business_date,
         rows=rows,
         summary=summary,
         warnings=warnings,

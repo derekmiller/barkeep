@@ -1,4 +1,4 @@
-"""Idempotent loading of parsed weekly reports into Postgres."""
+"""Idempotent loading of parsed daily reports into Postgres."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from typing import Any
 import psycopg
 
 from barkeep import __version__ as PARSER_VERSION
-from barkeep.parser import ParseError, ParseResult, parse_csv, parse_filename
+from barkeep.parser import (
+    ParseError,
+    ParseResult,
+    is_legacy_report_filename,
+    parse_csv,
+    parse_filename,
+)
 
 from .errors import LoaderError, ReportRejected
 from .venues import canonical_venue, venue_aliases_from_env
@@ -28,8 +34,7 @@ class LoadResult:
     filename: str
     status: Status
     venue: str | None = None
-    period_start: date | None = None
-    period_end: date | None = None
+    business_date: date | None = None
     message: str | None = None
 
 
@@ -39,23 +44,21 @@ def _log(
     filename: str,
     status: Status,
     venue: str | None,
-    period_start: date | None,
-    period_end: date | None,
+    business_date: date | None,
     content_sha256: str | None = None,
     message: str | None = None,
 ) -> None:
     conn.execute(
         """
         INSERT INTO core.ingest_log (
-            venue, period_start, period_end, filename,
+            venue, business_date, filename,
             content_sha256, parser_version, status, message
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         """,
         (
             venue,
-            period_start,
-            period_end,
+            business_date,
             filename,
             content_sha256,
             PARSER_VERSION,
@@ -65,30 +68,16 @@ def _log(
     )
 
 
-def _require_week(result: ParseResult, filename: str, digest: str) -> None:
-    if result.days_covered != 7 or result.period_start.weekday() != 6:
-        raise ReportRejected(
-            f"{filename}: expected a full Sunday-Saturday week, got "
-            f"{result.period_start} -> {result.period_end} "
-            f"({result.days_covered} days)",
-            venue=result.venue,
-            period_start=result.period_start,
-            period_end=result.period_end,
-            content_sha256=digest,
-        )
-
-
 def _require_summary(result: ParseResult, filename: str, digest: str) -> None:
     # The parser accepts a file without its REPORT SUMMARY row, but every real
     # export ends with one. A file cut off cleanly between rows still parses, and
     # only the summary cross-check could notice the missing tail, so loading it
-    # would publish a short week as a complete one.
+    # would publish a short day as a complete one.
     if result.summary is None:
         raise ReportRejected(
             f"{filename}: no REPORT SUMMARY row; the file may be truncated",
             venue=result.venue,
-            period_start=result.period_start,
-            period_end=result.period_end,
+            business_date=result.business_date,
             content_sha256=digest,
         )
 
@@ -98,14 +87,13 @@ def load_file(
     data: bytes,
     filename: str,
     *,
-    require_week: bool = True,
     venue_aliases: Mapping[str, str] | None = None,
 ) -> LoadResult:
-    """Parse and load one report, replacing any existing report for its period.
+    """Parse and load one daily report, replacing any existing report for its date.
 
-    The file is keyed by ``(venue, period_start, period_end)``, not by filename.
-    Re-loading identical bytes is a no-op; loading different bytes for the same
-    period replaces that period's facts atomically.
+    The file is keyed by ``(venue, business_date)``, not by filename. Re-loading
+    identical bytes is a no-op; loading different bytes for the same business
+    date replaces that day's facts atomically.
 
     A report without its ``REPORT SUMMARY`` row is rejected with
     :class:`ReportRejected`: the summary is the only cross-check that can detect
@@ -125,8 +113,6 @@ def load_file(
 
     digest = hashlib.sha256(data).hexdigest()
     _require_summary(parsed, filename, digest)
-    if require_week:
-        _require_week(parsed, filename, digest)
 
     try:
         status, message = _apply_report(conn, parsed, digest, filename)
@@ -137,9 +123,83 @@ def load_file(
         filename=filename,
         status=status,
         venue=parsed.venue,
-        period_start=parsed.period_start,
-        period_end=parsed.period_end,
+        business_date=parsed.business_date,
         message=message,
+    )
+
+
+_SALE_LINE_COLUMNS = (
+    "report_id",
+    "line_number",
+    "order_item_id",
+    "order_id",
+    "bill_number",
+    "item_id",
+    "item_name",
+    "item_key",
+    "short_name",
+    "upc",
+    "sales_category",
+    "menu_group",
+    "menu_group_id",
+    "quantity",
+    "pre_tax_amount",
+    "total_amount",
+    "item_discounts",
+    "bill_discounts",
+    "base_price",
+    "actual_cost",
+    "total_tax",
+    "text_modifier_amount",
+    "is_modifier",
+    "is_voided",
+    "course_number",
+    "default_course_number",
+    "paid_at",
+    "sent_at",
+    "server",
+    "table_name",
+    "party_name",
+    "section_name",
+    "order_type",
+)
+
+
+def _sale_line_values(report_id: int, row: Any) -> tuple[Any, ...]:
+    return (
+        report_id,
+        row.line_number,
+        row.order_item_id,
+        row.order_id,
+        row.bill_number,
+        row.item_id,
+        row.item_name,
+        row.item_key,
+        row.short_name,
+        row.upc,
+        row.sales_category,
+        row.menu_group,
+        row.menu_group_id,
+        row.quantity,
+        row.pre_tax_amount,
+        row.total_amount,
+        row.item_discounts,
+        row.bill_discounts,
+        row.base_price,
+        row.actual_cost,
+        row.total_tax,
+        row.text_modifier_amount,
+        row.is_modifier,
+        row.is_voided,
+        row.course_number,
+        row.default_course_number,
+        row.paid_at,
+        row.sent_at,
+        row.server,
+        row.table_name,
+        row.party_name,
+        row.section_name,
+        row.order_type,
     )
 
 
@@ -151,22 +211,22 @@ def _apply_report(
 ) -> tuple[str, str | None]:
     """Insert, replace, or skip one report; return ``(status, message)``."""
     with conn.transaction():
-        # Serialise concurrent loads of the same period. SELECT ... FOR UPDATE
-        # cannot lock a row that does not exist yet, so two concurrent
-        # first-loads would otherwise race into report_period_unique.
+        # Serialise concurrent loads of the same business date. SELECT ... FOR
+        # UPDATE cannot lock a row that does not exist yet, so two concurrent
+        # first-loads would otherwise race into report_business_date_unique.
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"{parsed.venue}|{parsed.period_start}|{parsed.period_end}",),
+            (f"{parsed.venue}|{parsed.business_date}|daily",),
         )
 
         existing = conn.execute(
             """
             SELECT id, content_sha256
             FROM core.report
-            WHERE venue = %s AND period_start = %s AND period_end = %s
+            WHERE venue = %s AND business_date = %s
             FOR UPDATE
             """,
-            (parsed.venue, parsed.period_start, parsed.period_end),
+            (parsed.venue, parsed.business_date),
         ).fetchone()
 
         if existing is not None and existing[1] == digest:
@@ -175,8 +235,7 @@ def _apply_report(
                 filename=filename,
                 status="skipped",
                 venue=parsed.venue,
-                period_start=parsed.period_start,
-                period_end=parsed.period_end,
+                business_date=parsed.business_date,
                 content_sha256=digest,
                 message="identical report already loaded",
             )
@@ -185,7 +244,7 @@ def _apply_report(
         if existing is not None:
             report_id = existing[0]
             conn.execute(
-                "DELETE FROM core.sales_row WHERE report_id = %s", (report_id,)
+                "DELETE FROM core.sale_line WHERE report_id = %s", (report_id,)
             )
             conn.execute(
                 "DELETE FROM core.report_summary WHERE report_id = %s",
@@ -194,37 +253,28 @@ def _apply_report(
             conn.execute(
                 """
                 UPDATE core.report
-                SET days_covered = %s,
-                    filename = %s,
+                SET filename = %s,
                     content_sha256 = %s,
                     parser_version = %s,
                     ingested_at = now()
                 WHERE id = %s
                 """,
-                (
-                    parsed.days_covered,
-                    filename,
-                    digest,
-                    PARSER_VERSION,
-                    report_id,
-                ),
+                (filename, digest, PARSER_VERSION, report_id),
             )
             status = "replaced"
         else:
             inserted = conn.execute(
                 """
                 INSERT INTO core.report (
-                    venue, period_start, period_end, days_covered,
-                    filename, content_sha256, parser_version
+                    venue, business_date, filename,
+                    content_sha256, parser_version
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
                     parsed.venue,
-                    parsed.period_start,
-                    parsed.period_end,
-                    parsed.days_covered,
+                    parsed.business_date,
                     filename,
                     digest,
                     PARSER_VERSION,
@@ -238,50 +288,37 @@ def _apply_report(
             conn.execute(
                 """
                 INSERT INTO core.report_summary (
-                    report_id, label, units, gross_sales,
-                    item_discounts, bill_discounts, net_sales
+                    report_id, label, entries, quantity,
+                    pre_tax_amount, total_amount, item_discounts,
+                    bill_discounts, base_price, actual_cost,
+                    total_tax, text_modifier_amount
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     report_id,
                     summary.label,
-                    summary.units,
-                    summary.gross_sales,
+                    summary.entries,
+                    summary.quantity,
+                    summary.pre_tax_amount,
+                    summary.total_amount,
                     summary.item_discounts,
                     summary.bill_discounts,
-                    summary.net_sales,
+                    summary.base_price,
+                    summary.actual_cost,
+                    summary.total_tax,
+                    summary.text_modifier_amount,
                 ),
             )
 
+        placeholders = ", ".join(["%s"] * len(_SALE_LINE_COLUMNS))
         with conn.cursor() as cursor:
             cursor.executemany(
-                """
-                INSERT INTO core.sales_row (
-                    report_id, venue, period_start, period_end,
-                    item_name, item_key, sales_category, menu_group,
-                    units, gross_sales, item_discounts, bill_discounts, net_sales
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                f"""
+                INSERT INTO core.sale_line ({", ".join(_SALE_LINE_COLUMNS)})
+                VALUES ({placeholders})
                 """,
-                [
-                    (
-                        report_id,
-                        parsed.venue,
-                        parsed.period_start,
-                        parsed.period_end,
-                        row.item_name,
-                        row.item_key,
-                        row.sales_category,
-                        row.menu_group,
-                        row.units,
-                        row.gross_sales,
-                        row.item_discounts,
-                        row.bill_discounts,
-                        row.net_sales,
-                    )
-                    for row in parsed.rows
-                ],
+                [_sale_line_values(report_id, row) for row in parsed.rows],
             )
 
         _log(
@@ -289,8 +326,7 @@ def _apply_report(
             filename=filename,
             status=status,
             venue=parsed.venue,
-            period_start=parsed.period_start,
-            period_end=parsed.period_end,
+            business_date=parsed.business_date,
             content_sha256=digest,
         )
 
@@ -313,18 +349,16 @@ def _failure_details(
     details: dict[str, Any] = {"content_sha256": hashlib.sha256(data).hexdigest()}
 
     venue = getattr(exc, "venue", None)
-    period_start = getattr(exc, "period_start", None)
-    period_end = getattr(exc, "period_end", None)
+    business_date = getattr(exc, "business_date", None)
 
     if venue is None:
         try:
-            venue, period_start, period_end = parse_filename(filename)
+            venue, business_date = parse_filename(filename)
         except ParseError:
             return details
 
     details["venue"] = canonical_venue(venue, aliases)
-    details["period_start"] = period_start
-    details["period_end"] = period_end
+    details["business_date"] = business_date
     return details
 
 
@@ -334,8 +368,7 @@ def record_failure(
     message: str,
     *,
     venue: str | None = None,
-    period_start: date | None = None,
-    period_end: date | None = None,
+    business_date: date | None = None,
     content_sha256: str | None = None,
 ) -> None:
     """Record a failed ingest without aborting the rest of a directory load."""
@@ -345,8 +378,7 @@ def record_failure(
             filename=filename,
             status="failed",
             venue=venue,
-            period_start=period_start,
-            period_end=period_end,
+            business_date=business_date,
             content_sha256=content_sha256,
             message=message,
         )
@@ -373,16 +405,19 @@ def record_file_failure(
 
 
 def _matching_files(directory: Path, pattern: str) -> list[Path]:
-    """Return files matching ``pattern``, ignoring case on the suffix.
+    """Return matching files, ignoring the retired weekly report format.
 
-    Email ingestion accepts ``*.CSV`` (``attachments.is_sales_report`` lowercases
-    the name), so a directory scan that only matched ``*.csv`` would silently
-    skip the same file dropped in ``data/raw/``.
+    Email ingestion accepts ``*.CSV`` (the filename matcher is case-insensitive),
+    so a directory scan that only matched ``*.csv`` would silently skip the same
+    file dropped in ``data/raw/``. The legacy weekly files that may still be in
+    that directory are skipped rather than logged as failures.
     """
     return sorted(
         path
         for path in directory.iterdir()
-        if path.is_file() and fnmatch.fnmatch(path.name.lower(), pattern.lower())
+        if path.is_file()
+        and fnmatch.fnmatch(path.name.lower(), pattern.lower())
+        and not is_legacy_report_filename(path.name)
     )
 
 
@@ -391,14 +426,13 @@ def load_directory(
     directory: str | Path,
     *,
     pattern: str = "*.csv",
-    require_week: bool = True,
     venue_aliases: Mapping[str, str] | None = None,
 ) -> list[LoadResult]:
-    """Load every matching CSV in ``directory``, continuing after failures.
+    """Load every matching daily CSV in ``directory``, continuing after failures.
 
-    ``require_week=False`` relaxes the weekly-only rule and nothing else: a file
-    with no ``REPORT SUMMARY`` row is still rejected, because a report truncated
-    between rows cannot be told from a complete one whatever its length.
+    Files matching the retired weekly filename format are ignored. Every other
+    matching file is attempted; a failure is recorded in ``core.ingest_log`` and
+    the batch continues.
     """
     aliases = (
         venue_aliases_from_env() if venue_aliases is None else venue_aliases
@@ -412,7 +446,6 @@ def load_directory(
                     conn,
                     data,
                     path.name,
-                    require_week=require_week,
                     venue_aliases=aliases,
                 )
             )

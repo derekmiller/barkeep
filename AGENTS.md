@@ -2,12 +2,12 @@
 
 ## 1. What this project is
 
-A pipeline library that turns TouchBistro "SalesByMenuItem" CSV exports into
+A pipeline library that turns TouchBistro "DetailedSales" daily CSV exports into
 queryable Postgres data:
 
     TouchBistro scheduled report (email, CSV attachment)
         -> barkeep.ingest      IMAP poller
-        -> barkeep.parser      pure CSV -> typed objects
+        -> barkeep.parser      pure CSV -> typed sale lines
         -> barkeep.loader      idempotent Postgres replace
         -> analytics views
         -> Metabase / any other BI tool
@@ -15,58 +15,66 @@ queryable Postgres data:
 The parser remains a pure function. Database, email, and scheduling concerns live
 in separate packages and never leak into `barkeep.parser`.
 
+The retired weekly `SalesByMenuItem` report is gone. Migration `003` drops its
+tables and views permanently; weekly and monthly **analytics rollups** are now
+derived from the daily line grain.
+
 ### Naming and layout
 
 The project is called **`barkeep`**. The TouchBistro format is confined to the
 parsing modules; it must not leak into package names, module names, or public API
-names.
+names. The literal report name `DetailedSales` appears only in the filename
+matcher.
 
 ```
 barkeep/
 ├── AGENTS.md
 ├── pyproject.toml
 ├── compose.yaml
+├── compose.metabase.yaml
+├── compose.dev.yaml
 ├── .env.example
+├── docs/
+│   └── analytics-contract.md
 ├── sql/
-│   ├── 001_schema.sql
-│   └── 002_views.sql
+│   ├── 001_schema.sql       # historical weekly (do not edit)
+│   ├── 002_views.sql        # historical weekly (do not edit)
+│   └── 003_daily_sales.sql  # drops weekly, defines daily model + views
 ├── src/barkeep/
 │   ├── __init__.py
 │   ├── parser/
-│   │   ├── __init__.py      # public API: parse_csv, models, errors
+│   │   ├── __init__.py      # public API
 │   │   ├── errors.py        # exception hierarchy
-│   │   ├── models.py        # ParseResult, SalesRow, SummaryRow
-│   │   ├── filename.py      # vendor filename contract -> venue + period
+│   │   ├── models.py        # ParseResult, SaleLine, DailySummary
+│   │   ├── filename.py      # filename contract -> venue + business_date
 │   │   ├── money.py         # Decimal parsing (comma-safe)
 │   │   ├── normalise.py     # item_key normalisation
 │   │   └── parse.py         # parse_csv()
 │   ├── loader/
 │   │   ├── __init__.py
-│   │   ├── db.py            # Postgres connection
-│   │   ├── errors.py        # LoaderError
-│   │   ├── load.py          # transactional replace + ingest log
-│   │   ├── migrate.py       # numbered SQL migrations
-│   │   ├── secrets.py       # read a secret from a file
-│   │   └── venues.py        # venue alias resolution
+│   │   ├── db.py
+│   │   ├── errors.py        # LoaderError, ReportRejected
+│   │   ├── load.py
+│   │   ├── migrate.py
+│   │   ├── secrets.py
+│   │   └── venues.py
 │   └── ingest/
 │       ├── __init__.py
-│       ├── __main__.py      # python -m barkeep.ingest
-│       ├── attachments.py   # email -> CSV attachments
-│       └── imap.py          # IMAP poller
+│       ├── __main__.py
+│       ├── attachments.py
+│       └── imap.py
 └── tests/
     ├── fixtures/
-    │   ├── Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv
-    │   ├── Example_Venue-SalesByMenuItem-2026-11-15-2026-11-15.csv
-    │   ├── Example_Venue-SalesByMenuItem-2026-11-16-2026-11-16.csv
-    │   ├── Test_Venue-SalesByMenuItem-2024-06-28-2024-07-04.csv
-    │   └── Test_Venue-SalesByMenuItem-2025-09-28-2025-10-04.csv
+    │   ├── Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv
+    │   └── Example_Venue-DetailedSales-2026-11-18-2026-11-18.csv
     ├── parser/
     │   ├── test_parse.py
     │   └── test_corpus.py
     ├── loader/
     │   └── test_load.py
     └── ingest/
-        └── test_attachments.py
+        ├── test_attachments.py
+        └── test_imap.py
 ```
 
 Rules that follow from this:
@@ -75,8 +83,6 @@ Rules that follow from this:
   `barkeep.ingest`. Dependencies flow one way: parser <- loader <- ingest.
 - Do not name anything `touchbistro_*`. Vendor-specific knowledge lives in the
   parser's behaviour, documented in this file — not in identifiers.
-- Do not create a `pos_parser` package. Earlier discussion used that name; it is
-  superseded.
 - `pyproject.toml` project name is `barkeep`, package directory `src/barkeep/`.
 - Database dependencies belong in the `loader` optional extra. The parser keeps
   zero third-party dependencies.
@@ -86,661 +92,437 @@ Rules that follow from this:
 - `parse_csv(data: bytes, filename: str) -> ParseResult` — pure. Same input,
   same output, no side effects, no I/O, no global state, no clock reads.
 - `barkeep.parser` must not import `psycopg`, `barkeep.loader`,
-  `barkeep.ingest`, any network library, or any scheduler. Purity applies to the
-  parser package; the loader and ingest packages are where I/O lives.
+  `barkeep.ingest`, any network library, or any scheduler.
 - Do **not** call `datetime.date.today()` or `datetime.now()` anywhere in the
-  parser. Dates come only from the filename.
-- Money and quantities are `decimal.Decimal`. **Never `float`** anywhere in this
-  project, including tests and database code.
+  parser. The business date comes only from the filename; timestamps are read
+  verbatim from the file.
+- Money and quantities are `decimal.Decimal`. **Never `float`**, anywhere.
 - Return results; do not mutate inputs.
 - Raise a specific exception subclass on bad input. Never return `None` to
   signal failure. Never silently skip a row that fails to parse.
 - Loading must be idempotent and transactional: identical bytes are skipped,
-  changed bytes for an existing period replace that period atomically, and a
-  failed load never leaves a partial report behind.
+  changed bytes for an existing day replace that day atomically, and a failed
+  load never leaves a partial report behind.
 
 ## 3. Filename contract
 
-    {venue}-SalesByMenuItem-{YYYY-MM-DD}-{YYYY-MM-DD}.csv
+    {venue}-DetailedSales-{YYYY-MM-DD}-{YYYY-MM-DD}.csv
 
 Example:
 
-    Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv
-    -> venue = "Example_Venue"
-    -> period_start = 2026-11-08
-    -> period_end   = 2026-11-14
+    Bay_Horse_Tavern-DetailedSales-2026-12-07-2026-12-07.csv
+    -> venue = "Bay_Horse_Tavern"
+    -> business_date = 2026-12-07
 
 Rules:
-- The CSV contains **no date column**. Period comes only from the filename.
+- The CSV contains **no date column**. The business date comes only from the
+  filename.
+- Both filename dates must be equal. A range is not a daily report; raise
+  `FilenameParseError`.
 - If the filename does not match, raise `FilenameParseError`. Do not guess.
-- `period_end` may equal `period_start` (a single-day report). That is valid.
-- Compute `days_covered = (period_end - period_start).days + 1`.
-- Do not validate that `days_covered == 7`. Reports of other lengths are legal
-  and must parse.
+- The report name is matched case-insensitively and the `.csv` suffix too; the
+  scheduled export names the location id (`54011-DetailedSales-…`) and a manual
+  web export names the venue.
+- `is_report_filename` accepts the contract; `is_legacy_report_filename` detects
+  the retired `SalesByMenuItem` name so directory scans can skip it.
 
 ## 4. CSV format
 
-- UTF-8, no BOM, LF line endings, comma-delimited, fields quoted.
-- Three header layouts are accepted. The header must match one of them exactly;
-  anything else raises `FormatError`. Column names have no leading/trailing
-  whitespace.
-
-  **Standard (14 columns):**
+- UTF-8, comma-delimited, fields quoted as needed. One header: exactly 30
+  columns, matched positionally by name in `HEADER` (`parse.py`):
 
   ```
-  Menu Item
-  Sales Category
-  Menu Group
-  Menu Item Void Quantity
-  Voids
-  Menu Item Quantity
-  Gross Sales
-  Item Discounts
-  Bill Discounts
-  Net Sales
-  Menu Item Quantity (Refunds)
-  Refund Amount (Net Sales)
-  Sales Percentage
-  Total Tax
+  Sales Category, Menu Group, Menu Group ID, Menu Item,
+  Short Name (Menu item), Menu Item ID, UPC, Quantity,
+  Course Number, Default Course Number, Order Item ID,
+  Is Menu Item Modifier, Text Modifier Amount, Pre-tax Amount,
+  Total Amount, Item Discounts, Bill Discounts, Is Voided,
+  Base Price, Actual Cost, Paid Time, Sent Time, Order ID,
+  Bill Number, Total Tax, Server, Table Name, Party Name,
+  Section Name, Order Type
   ```
 
-  **Tax-split (16 columns):** identical to the standard layout, except the
-  final `Total Tax` column is replaced by `Tax 1`, `Tax 2`, `Tax 3`.
+- The header must match `HEADER` exactly; reordered, missing, or extra columns
+  raise `FormatError`.
+- `Menu Group` can contain an embedded newline inside its quoted field. Read with
+  the `csv` module. Never `split(",")` or `splitlines()` on raw text.
+- `Sales Category` is trimmed. `item_name`, `menu_group`, and other display
+  fields stay verbatim.
+- Blank padding lines (e.g. a trailing `\n\n`) are ignored; a row with the wrong
+  width raises `RowParseError`.
 
-  **Legacy (15 columns):**
-
-  ```
-  Menu Item
-  Sales Category
-  Menu Group
-  Menu Item Void Quantity
-  Voids
-  Menu Item Quantity
-  Gross Sales
-  Discounts
-  Net Sales
-  Menu Item Quantity (Refunds)
-  Refund Amount (Net Sales)
-  Sales Percentage
-  Tax 1
-  Tax 2
-  Tax 3
-  ```
-
-- In the legacy layout, monetary cells are `$`-prefixed and negative amounts
-  appear as `-$214.25`. Strip `$` and thousands separators before `Decimal`.
-- In the legacy layout, `Discounts` is a combined total: store it in
-  `item_discounts`, set `bill_discounts = 0.00`, and record a warning in
-  `ParseResult.warnings`.
-- `sales_category` may carry surrounding whitespace in any layout (observed in
-  both legacy and current files); trim it. `item_name` and `menu_group` stay
-  verbatim.
-- Validate the header against an accepted layout. If no layout matches, raise
-  `FormatError` — do not index positionally on faith.
-- `Menu Group` **can contain an embedded newline** inside its quoted field,
-  e.g. `"Important" Beers &\nSeltzers`. Read with the `csv` module.
-  **Never `split(",")`, never `splitlines()` on the raw text.**
-
-## 5. Hard invariants (each is a real observed defect)
+## 5. Hard invariants
 
 ### 5.1 The summary row must be excluded
-The final row is a totals row labelled `REPORT SUMMARY (N entries)`, with blank
-`Sales Category` and `Menu Group`. Its numeric columns are **totals of all rows
-above it**.
+The final row is a totals row labelled `REPORT SUMMARY (N entries)` in the
+`Sales Category` column. Its numeric columns are totals of every row above it.
+Keep it in `ParseResult.summary`; never put it in `ParseResult.rows`.
 
-If you include it, every aggregate doubles exactly. This is the single most
-likely bug in this project.
+Every body-row total is checked against the summary: `quantity`,
+`pre_tax_amount`, `total_amount`, `item_discounts`, `bill_discounts`,
+`base_price`, `actual_cost`, `total_tax`, and `text_modifier_amount`. The
+`entries` count stated in the label is checked against `len(rows)` too, because
+it is the only thing that notices a zero-valued row lost between body and
+totals. Any mismatch raises `IntegrityError`.
 
-Detection (use both conditions):
-```
-row[0].startswith("REPORT SUMMARY")  or  (row[1].strip() == "" and row[2].strip() == "")
-```
-Keep the summary in `ParseResult.summary` (it is a useful cross-check), but it
-must never appear in `ParseResult.rows`.
-
-**Mandatory self-check:** `sum(row.units for row in result.rows)` must equal
-`result.summary.units`. If it does not, raise `IntegrityError`. This is your
-double-counting alarm — implement it, do not skip it.
-
-The same check applies to every totalled money column — `gross_sales`,
-`item_discounts`, `bill_discounts`, and `net_sales`. Units alone can agree while
-money does not: a dropped zero-unit comp row is invisible to a units-only check.
-All 114 corpus files satisfy every column exactly.
-
-The parser accepts a file with no summary row (`summary is None`), because
-parsing is not the place to decide policy. The loader rejects it (§13.1): a file
-truncated cleanly between rows still parses, and the summary is the only thing
-that could reveal the missing tail.
+The parser accepts a file with no summary row (`summary is None`); the loader
+rejects it (`ReportRejected`).
 
 ### 5.2 Thousands separators
-Summary-row values contain commas: `1,620.00`, `8,163.50`, `7,973.50`.
-`Decimal("1,620.00")` raises `InvalidOperation`. Strip commas before parsing.
-Body rows in the current fixtures have no commas, but strip unconditionally —
-do not special-case the summary row only.
+Body-row numbers (`Quantity`, `Pre-tax Amount`, `Base Price`, …) and summary
+totals can contain commas: `1,177.00`, `1,502.56`. Strip commas and `$`
+unconditionally before `Decimal`.
 
-### 5.3 Pre-rounded percentage
-`Sales Percentage` is rounded per row and does **not** sum to 100:
-- daily summary: `100.00%`
-- weekly summary: `99.99%`
+### 5.3 There is no arithmetic identity
+Unlike the weekly report, daily detail does **not** satisfy
+`base_price * quantity - discounts = pre_tax_amount`. `Base Price` is list-price
+metadata and is inherited from the parent for modifier lines; the charged
+amount can differ (e.g. a well drink with a discount). Do **not** assert any
+per-row money identity. Store `base_price` and never derive revenue from it.
 
-Parse it, never validate it, never aggregate it. Shares must be recomputed from
-`Net Sales` if needed.
+### 5.4 Revenue columns
+`pre_tax_amount` and `total_amount` are the reliable sales figures. `Base Price`
+is **not** gross revenue. `Total Tax`, `Actual Cost`, and `Text Modifier Amount`
+are parsed and stored but are `0.00` in observed exports; do not assume they are
+always zero.
 
-### 5.4 Total Tax is always zero
-`Total Tax` is `0.00` on every row by design. TouchBistro excludes tax from
-this report. Do not treat this as "no tax was charged".
+### 5.5 Fees and voids
+- `Sales Category = 'Fees'` rows (e.g. `Credit Card Fee`) are real lines. Store
+  them. They appear only in `v_sale_line`.
+- `Is Voided = Yes` rows are retained. They appear only in `v_sale_line`.
+- Every aggregate view excludes both fee and voided lines.
 
-### 5.5 Arithmetic identity to preserve
-For every body row in the standard and tax-split layouts:
-`Gross Sales - Item Discounts - Bill Discounts == Net Sales`.
+### 5.6 Modifiers
+`Is Menu Item Modifier = Yes` rows are additive priced add-ons, **not**
+duplicates of their parent. Store and include them; do not roll them up.
 
-For every body row in the legacy layout (one combined discount column):
-`Gross Sales - Discounts == Net Sales`. The parser maps `Discounts` to
-`item_discounts` and sets `bill_discounts = 0.00`, so the same check applies.
+## 6. Quantity semantics
 
-Assert it per row and raise `IntegrityError` on violation — if TouchBistro ever
-changes this, you want to know loudly.
-
-### 5.6 Refund and void columns
-`Menu Item Void Quantity`, `Voids`, `Menu Item Quantity (Refunds)`,
-`Refund Amount (Net Sales)`, and `Bill Discounts` are `0.00` in the main weekly
-and daily fixtures, but they are **not** always zero in real exports: the
-edge-case fixture carries nonzero voids and refunds, and the corpus scan found
-hundreds of such rows. Parse and store them anyway. Do not assume they are
-always zero, and do not drop the columns. The legacy layout has no separate
-`Bill Discounts` column; its combined `Discounts` is handled per §4.
-
-## 6. Units semantics
-
-`Menu Item Quantity` is **gross units** — units sold, before refunds. This is
-confirmed by the system owner, not inferred. Consequence:
-
-- Do **not** subtract refunds from `Menu Item Quantity`.
-- If net units are ever needed, they must be derived separately and labelled
-  `units_net`, never silently.
-- Document the gross semantics in the `SalesRow` docstring.
-
-`Net Sales` is a *revenue* figure (after discounts). It is **not** the unit
-count. Units and revenue legitimately diverge: `Zero Net Item` has `units == 1`
-and `net_sales == 0.00` (fully comped, `Item Discounts == 8.00`). Never infer one
-from the other, and never divide by units without handling zero.
+`Quantity` is the exported line quantity, gross of refunds and void marks.
+Voided lines keep their quantity; do not net them into a sold total. If a net
+figure is ever needed it must be derived and labelled, never silently.
 
 ## 7. Item identity and renaming
 
-**This is the subtlest area in the project. Read carefully.**
+### 7.1 `Menu Item ID` is the stable identifier
+The export carries a `Menu Item ID`. Group by it, never by display name.
+`item_name` is a display string that can be renamed mid-history; a rename does
+not change history because the ID is stable.
 
-### 7.1 Names are not stable identifiers
-Menu items **can be renamed mid-history** (confirmed). Over a two-year backfill,
-`"Alpha Lager"` may have been called something else in 2024. The export contains
-**no item ID column** — only the display name.
-
-Therefore: `item_name` is a *display string*, not an identity. A parser cannot
-resolve renames, and must not pretend to.
-
-### 7.2 The same name appears in multiple menu groups
-An item is reported once per `Menu Group` it was rung against. Observed in the
-weekly fixture — 2 names, 10 rows, 8 distinct names:
-
-| Name | Rows | Total units |
-|---|---|---|
-| Alpha Lager | 2 | 15 |
-| Gamma Soda | 2 | 12 |
-
-The natural key for a row is `(item_name, sales_category, menu_group)` — verified
-unique in both files (10/10 and 4/4). Do not deduplicate by name.
+### 7.2 The same item appears on many lines
+An item is reported once per line rung, so one `item_id` has many rows per day.
+The natural key of a line is `order_item_id`, which is unique within a report;
+the loader enforces `(report_id, order_item_id)` uniqueness.
 
 ### 7.3 Do NOT auto-merge or fuzzy-match names
-Fuzzy matching here is actively destructive. These are **different products**:
+Different products can look similar (`Alpha Lager` vs `Alpha Lager - Pint`,
+`Rye's Bitter` vs `Rye’s - Pint`). The parser does not merge names and does not
+strip size suffixes. Rename resolution is out of scope; `v_item_name_history`
+lets a human audit it.
 
-- `Rye's Bitter` and `Rye’s - Pint` — different items, and the
-  first uses a straight apostrophe while the second uses a curly one (U+2019).
-- `Alpha Lager`, `Alpha Lager - Pint`, `Alpha Lager - Pitcher`, and
-  `Alpha Lager - Tower` — four distinct products.
-- `Gamma Ale` and `Gamma Soda`.
-- `Delta Shot` and `Delta Shot Reserve` (both `Spirits`).
-
-Never merge two names because they look similar. Never strip size suffixes.
-
-### 7.4 What the parser MUST do instead
+### 7.4 What the parser MUST do
 Emit both:
-- `item_name` — verbatim, exactly as in the file, no case changes.
-- `item_key` — a normalised comparison key: Unicode **NFC**; curly apostrophes
+- `item_name` — verbatim, no case changes.
+- `item_key` — normalised comparison key: Unicode **NFC**; curly apostrophes
   (U+2019, U+2018) mapped to ASCII `'`; whitespace collapsed and trimmed;
-  otherwise unchanged. Do **not** lowercase (it risks merging distinct products
-  on case-sensitive menus) and do not remove punctuation.
+  otherwise unchanged. Do not lowercase; do not strip accents.
 
-Apply the same normalisation to `menu_group` (it may contain a newline — replace
-runs of whitespace, including newlines, with a single space in the *key* only;
-keep the raw value verbatim in `menu_group`).
-
-Rename resolution is **out of scope for the parser**. It will be handled later
-by a human-curated alias table mapping historical names to a current product.
-The parser's only obligation is to record raw names faithfully and provide a
-consistent key.
+Apply the same whitespace-collapsing key normalisation to `menu_group` only in
+the view; keep the raw value in `menu_group`.
 
 ### 7.5 Non-ASCII names are expected
-Observed: `Café Blanco` (U+00E9), `Rye’s - Pint` (U+2019).
-
-`item_key` is a **comparison key, not an ASCII slug**. It normalises apostrophe
-variants and whitespace only. It must **not** strip accents and must **not** be
-forced to pure ASCII:
-
-- `Café Blanco` -> `item_key == "Café Blanco"` (the é is preserved)
-- `Rye’s - Pint` -> `item_key == "Rye's - Pint"` (apostrophe only)
-
-Stripping accents would risk conflating genuinely different menu items. If an
-ASCII-only form is ever needed for search, that is a display concern for a later
-stage, not the parser's job.
+`Café Blanco` keeps its é in `item_key`. `item_key` is a comparison key, not an
+ASCII slug.
 
 ## 8. `menu_group` is unreliable
 
-`menu_group` reflects how staff rang the item, not what it is. Non-alcoholic
-items are routinely filed under spirits:
+`menu_group` reflects how staff rang an item, not what it is. Do not validate
+category against it, do not derive a hierarchy, and do not build a rollup on it.
+Store it raw (it may contain a newline); `v_sale_line` exposes both
+`menu_group_raw` and a whitespace-collapsed `menu_group` for display.
 
-- `Gamma Soda` under `Spirits - Tequila`, `Spirits - Whiskey`, and `Wells`
-- `Alpha Lager` under `Non-Alcoholic`, `Spirits - Tequila`, and `Wells`
-- `Delta Shot` under `Spirits - Vodka`, `Spirits - Rum`, and `Non-Alcoholic`
-- `Zero Net Item` under `Spirits - Whiskey`
-
-Consequences:
-- Do not validate category against menu group, and do not derive a hierarchy
-  from `menu_group`.
-- Do not build any rollup on `menu_group`.
-- Store it raw; treat it as descriptive metadata only.
-
-`sales_category` is usually one of `Alcohol`, `NA Drinks`, or `Food`, but it is
-not a closed set. Current exports also contain `UNCATEGORIZED`, `Merch`, and
-values with trailing whitespace such as `"Alcohol "`. Trim the value and store
-it as-is; do not reject or remap unknown categories. Use it for grouping, since
-it is still far more reliable than `menu_group`.
+`sales_category` is usually `Alcohol`, `NA Drinks`, `Food`, or `Fees`, but it is
+not a closed set. Trim and store as-is; do not reject or remap unknown values.
 
 ## 9. Data model
 
+`src/barkeep/parser/models.py`:
+
 ```python
 @dataclass(frozen=True)
-class SalesRow:
-    item_name: str        # verbatim as exported
-    item_key: str         # normalised lookup key
-    sales_category: str   # trimmed; usually Alcohol | NA Drinks | Food, but open
-    menu_group: str       # raw, may contain newline; unreliable
-    units: Decimal        # Menu Item Quantity, GROSS units
-    gross_sales: Decimal
+class SaleLine:
+    line_number: int
+    order_item_id: str
+    order_id: str
+    bill_number: str
+    item_id: str          # stable Menu Item ID
+    item_name: str        # verbatim display string
+    item_key: str         # normalised comparison key
+    short_name: str
+    upc: str
+    sales_category: str   # trimmed; Fees lines included
+    menu_group: str       # raw, may contain newline
+    menu_group_id: str
+    quantity: Decimal
+    pre_tax_amount: Decimal
+    total_amount: Decimal
     item_discounts: Decimal
     bill_discounts: Decimal
-    net_sales: Decimal
+    base_price: Decimal   # metadata only, not revenue
+    actual_cost: Decimal
+    total_tax: Decimal
+    text_modifier_amount: Decimal
+    is_modifier: bool
+    is_voided: bool
+    course_number: int | None
+    default_course_number: int | None
+    paid_at: datetime | None
+    sent_at: datetime | None
+    server: str
+    table_name: str
+    party_name: str
+    section_name: str
+    order_type: str
 
 @dataclass(frozen=True)
-class SummaryRow:
+class DailySummary:
     label: str
-    units: Decimal
-    gross_sales: Decimal
+    entries: int
+    quantity: Decimal
+    pre_tax_amount: Decimal
+    total_amount: Decimal
     item_discounts: Decimal
     bill_discounts: Decimal
-    net_sales: Decimal
+    base_price: Decimal
+    actual_cost: Decimal
+    total_tax: Decimal
+    text_modifier_amount: Decimal
 
 @dataclass(frozen=True)
 class ParseResult:
     venue: str
-    period_start: date
-    period_end: date
-    days_covered: int
-    rows: list[SalesRow]
-    summary: SummaryRow | None
+    business_date: date
+    rows: list[SaleLine]
+    summary: DailySummary | None
     warnings: list[str]
 ```
 
-`days_covered` is derived, not stored in the CSV.
-
-For legacy 15-column files, `item_discounts` holds the combined `Discounts`
-column and `bill_discounts` is `0.00`; `ParseResult.warnings` records that the
-split is unavailable. For tax-split files the three tax columns are parsed but
-not represented in the model.
+`parse_csv` emits a warning when a line's `Paid Time` is outside the business
+date and the following calendar day. Post-midnight paid times are valid and do
+not warn.
 
 ## 10. Fixtures and golden values
 
-Two synthetic fixtures live in `tests/fixtures/`. They contain no real sales
-data; every name, date, and amount is fabricated. All numbers below are the
-acceptance criteria.
+Two synthetic fixtures live in `tests/fixtures/`. Every name, date, and amount is
+fabricated.
 
-### Fixture A — `Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv`
-
-| Field | Value |
-|---|---|
-| venue | `Example_Venue` |
-| period_start | `2026-11-08` (Sunday) |
-| period_end | `2026-11-14` (Saturday) |
-| days_covered | `7` |
-| body rows | `10` |
-| summary rows excluded | `1` |
-| distinct item names | `8` |
-| sum(units) | `Decimal("55.00")` |
-| sum(gross_sales) | `Decimal("1502.56")` |
-| sum(item_discounts) | `Decimal("13.00")` |
-| sum(bill_discounts) | `Decimal("0.00")` |
-| sum(net_sales) | `Decimal("1489.56")` |
-
-Row-level spot checks (exact):
-
-| item_name | units | net_sales |
-|---|---|---|
-| `Epsilon Combo` | `1.00` | `1234.56` |
-| `Delta Shot` | `20.00` | `100.00` |
-| `Beta Wine` | `2.00` | `25.00` |
-| `Rye’s - Pint` | `3.00` | `10.00` |
-| `Zero Net Item` | `1.00` | `0.00` |
-
-Grouped-by-name aggregates (duplicate menu groups):
-
-| item_name | rows | sum(units) |
-|---|---|---|
-| `Alpha Lager` | 2 | `15.00` |
-| `Gamma Soda` | 2 | `12.00` |
-
-### Fixture B — `Example_Venue-SalesByMenuItem-2026-11-15-2026-11-15.csv`
+### Fixture A — `Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv`
 
 | Field | Value |
 |---|---|
 | venue | `Example_Venue` |
-| period_start | `2026-11-15` |
-| period_end | `2026-11-15` |
-| days_covered | **`1`** (single day — must not be assumed to be a week) |
-| body rows | `4` |
-| summary rows excluded | `1` |
-| distinct item names | `3` |
-| sum(units) | `Decimal("8.00")` |
-| sum(gross_sales) | `Decimal("31.00")` |
-| sum(item_discounts) | `Decimal("0.00")` |
-| sum(net_sales) | `Decimal("31.00")` |
+| business_date | `2026-11-17` |
+| body rows | `5` |
+| distinct item IDs | `5` |
+| sum(quantity) | `8.00` |
+| sum(pre_tax_amount) | `42.75` |
+| sum(total_amount) | `42.75` |
+| sum(item_discounts) | `2.00` |
+| summary entries | `5` |
 
-Row spot checks:
+Rows exercise: two lines sharing one order, a modifier line with a
+post-midnight `Paid Time` (`00:30`), a curly-apostrophe name, and an accented
+name.
 
-| item_name | units | net_sales |
-|---|---|---|
-| `Alpha Lager` | `2.00` | `10.00` |
-| `Delta Shot` | `3.00` | `9.00` |
-
-Grouped aggregates:
-
-| item_name | rows | sum(units) |
-|---|---|---|
-| `Gamma Soda` | 2 | `3.00` |
-
-### Edge-case fixture — `Example_Venue-SalesByMenuItem-2026-11-16-2026-11-16.csv`
-
-This fixture exists so the real-export edge cases discovered by the corpus scan
-are covered by committed tests instead of only by the local `data/raw/` corpus.
+### Fixture B — `Example_Venue-DetailedSales-2026-11-18-2026-11-18.csv`
 
 | Field | Value |
 |---|---|
 | venue | `Example_Venue` |
-| period_start / period_end | `2026-11-16` |
-| days_covered | `1` |
-| body rows | `3` |
-| distinct item names | `3` |
-| sum(units) | `Decimal("1203.00")` |
-| sum(gross_sales) | `Decimal("1274.00")` |
-| sum(item_discounts) | `Decimal("19.50")` |
-| sum(net_sales) | `Decimal("1254.50")` |
+| business_date | `2026-11-18` |
+| body rows | `5` |
+| sum(quantity) | `1,182.00` |
+| sum(pre_tax_amount) | `1,195.66` |
+| sum(item_discounts) | `12.00` |
 
-Rows exercise:
-
-| item_name | units | net_sales | Edge case |
-|---|---|---|---|
-| `Alpha Lager` | `24.00` | `79.50` | nonzero voids (`7.00` / `24.50`) and refunds (`-1.00` / `-3.50`) |
-| `Beta Wine` | `2.00` | `-2.00` | discounts exceed gross sales, so net is negative |
-| `Gamma Soda` | `1177.00` | `1177.00` | thousands separator in a body-row unit count (`1,177.00`) |
-
-The refund/void row still has gross units: `Menu Item Quantity` is `24.00`, not
-`23.00`.
-
-### Cross-fixture facts
-- Weekly `Alpha Lager` = `15` units; daily `Alpha Lager` = `2`.
-- Weekly `Gamma Soda` = `12` units; daily `Gamma Soda` = `3`.
-- Both files share byte-identical headers (14 columns).
-- The `Epsilon Combo` body row uses thousands separators (`1,234.56`), as do
-  the summary totals (`1,502.56`, `1,489.56`).
+Rows exercise: a fee line (`Credit Card Fee`), a voided line (`Old Fashioned`),
+a fully discounted zero-net line, a discounted line whose `base_price` exceeds
+`pre_tax_amount`, a `menu_group` with an embedded newline, a thousands separator
+in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
 
 ## 11. Testing requirements
 
-- Tests first: write `tests/test_parse.py` before the implementation.
 - Use `pytest`. Use `Decimal`, never `float`, in assertions.
-- Compare `Decimal("1502.56") == Decimal("1502.56")` — note
-  `Decimal("1502.56") == Decimal("1502.560")` is also `True`; do not rely on
-  string formatting for equality.
 - Cover at minimum:
-  1. Both fixtures parse without error; all golden values above match.
-  2. Summary row excluded — assert `len(result.rows)` and that the double-count
-     does not occur.
-  3. `days_covered == 7` and `days_covered == 1` respectively.
-  4. `menu_group` containing an embedded newline parses as one field; the value
-     `"Important" Beers &` + newline + `Seltzers` appears intact on a
-     `Gamma Soda` row.
-  5. Thousands separators parse: `Decimal("1,234.56")` → `Decimal("1234.56")`.
-  6. `Zero Net Item` keeps `units == Decimal("1.00")` and
-     `net_sales == Decimal("0.00")`.
-  7. `item_key` replaces U+2019 with ASCII `'` in `Rye’s - Pint`, while
-     `item_name` preserves the original codepoint. Assert the key is
-     `"Rye's - Pint"`. Separately assert `Café Blanco` keeps its é in
-     `item_key` (accents are not stripped).
-  8. Duplicate names are preserved, not merged — `Alpha Lager` yields 2 rows
-     totalling `15.00` units and `Gamma Soda` yields 2 rows totalling `12.00`.
-  9. A malformed filename raises `FilenameParseError`.
-  10. A row violating `gross - item_disc - bill_disc == net` raises
-      `IntegrityError`.
-  11. Both legacy layouts parse: the 16-column tax-split header and the
-      15-column combined-`Discounts` header. The latter records a warning and
-      maps `Discounts` to `item_discounts` with `bill_discounts == 0.00`.
-  12. The edge-case fixture covers real-export observations that must not rely
-      on the gitignored corpus: nonzero voids/refunds do not reduce gross units,
-      a negative `net_sales` row parses, and a thousands separator in a
-      body-row unit count parses.
-  13. `sales_category` whitespace is trimmed in every layout, and unexpected
-      values such as `UNCATEGORIZED` and `Merch` are preserved rather than
-      rejected or remapped.
+  1. Both fixtures parse; golden values match.
+  2. Summary row excluded; entry-count and every totalled column mismatch raise
+     `IntegrityError`.
+  3. Duplicate `Order Item ID` within a file raises `IntegrityError`.
+  4. Embedded newline in `menu_group` parses as one field.
+  5. Thousands separators parse in body and summary.
+  6. `is_modifier` and `is_voided` are parsed; fee category is preserved.
+  7. `item_key` folds U+2019 but preserves accents in `item_name`.
+  8. Malformed, multi-day, and invalid-date filenames raise
+     `FilenameParseError`.
+  9. Reordered/missing header raises `FormatError`; wrong row width raises
+     `RowParseError`; non-finite numbers raise `RowParseError`.
+  10. Post-midnight paid time does not warn; a far-out date does.
+  11. Loader: idempotent skip, atomic replace, summaryless rejection, weekly
+      files ignored, uppercase suffix accepted, venue aliases collapse identity,
+      DB errors surface as `LoaderError`, `analytics_reader` reads views but not
+      `core`, aggregate views exclude fees and voids, hourly hours run 24–47,
+      weekly/monthly completeness flags derive from loaded days.
 
-- Run the suite after every change and report actual output. Do not claim
-  passing tests without pasting the run.
+- Run both suites after every change and report actual output. Do not claim
+  passing tests without pasting the run. The `-m db` suite needs a Postgres
+  container and `DATABASE_URL`.
 
 ## 12. Style
 
 - Python 3.11+. Type hints everywhere. `from __future__ import annotations`.
-- `dataclasses` as specified. Frozen where given.
-- Docstrings on public functions and dataclasses. State gross-units semantics in
-  `SalesRow`.
+- `dataclasses` frozen where given.
+- Docstrings on public functions and dataclasses.
 - Parser exceptions in `parser/errors.py`: `ParseError` (base),
   `FilenameParseError`, `FormatError`, `IntegrityError`, `RowParseError`.
-  Loader failures use `loader.errors.LoaderError`.
-- Parser helpers are small and pure, under `src/barkeep/parser/`: `filename.py`,
-  `money.py`, `normalise.py`, `parse.py`, `models.py`, `errors.py`.
+  Loader failures: `loader.errors.LoaderError`, `ReportRejected`.
+- Parser helpers are small and pure under `src/barkeep/parser/`.
 - The parser has no third-party dependencies. `psycopg[binary]` is only in the
-  `loader`/`dev` optional extras and must never be imported by the parser.
-- Dependency direction is one-way: `parser <- loader <- ingest`. Do not import
-  upward.
+  `loader`/`dev` extras and must never be imported by the parser.
+- Dependency direction is one-way: `parser <- loader <- ingest`.
 
 ## 13. Loader and idempotency
 
-The loader lives in `src/barkeep/loader/` and is invoked after parsing.
-
-### 13.1 Weekly-only ingestion
-
-- The parser must parse any valid report length (see §3). The **loader** is the
-  layer that enforces weekly-only ingestion.
-- `load_file(..., require_week=True)` (the default) rejects any report where
-  `days_covered != 7` or `period_start.weekday() != 6` (Sunday) with
-  `LoaderError`. Do not weaken this in the default path.
+### 13.1 Daily ingestion
+- The parser parses any valid report; the loader owns policy.
 - `load_file` always rejects a report with no `REPORT SUMMARY` row with
-  `ReportRejected`, regardless of `require_week`. It is recorded as `failed` in
-  `core.ingest_log` with its identity and hash, and nothing is loaded.
+  `ReportRejected`, recorded as `failed` in `core.ingest_log` with its identity
+  and hash; nothing is loaded.
 
 ### 13.2 Report identity and replacement
-
-- Report identity is `(venue, period_start, period_end)` — **not** the filename.
-- Hash the raw bytes with SHA-256. If a report already exists for the same
-  identity with the same hash, the load is a `skipped` no-op.
-- If the identity exists with a different hash (a re-export/revision), replace
-  that report atomically in one transaction: delete its `sales_row` and
-  `report_summary` rows, update the `report` metadata, then insert the new rows.
-- A brand-new identity is a `loaded` insert.
-- The whole load runs inside `with conn.transaction():`; a failure rolls back and
-  never leaves a partial period.
-- Re-loading the same period must never duplicate facts.
-- The venue in a filename is unreliable in one specific way: a manual export
-  from the web UI writes the venue name (`Bay_Horse_Tavern-SalesByMenuItem-…`),
-  while the scheduled email attachment writes the TouchBistro location id
-  (`54011-SalesByMenuItem-…`). Both describe one bar. `BARKEEP_VENUE_ALIASES`
-  (`"54011=Bay_Horse_Tavern[,from=to]"`) is applied by the loader after parsing
-  and before identity is computed, so both formats resolve to one report. This
-  is explicit configuration, never inference: the parser still reports the
-  filename's venue verbatim, and nothing fuzzy-matches venue names. A malformed
-  alias entry, a self-mapping, or a cycle raises `LoaderError`.
+- Report identity is `(venue, business_date)` — **not** the filename.
+- SHA-256 the raw bytes. Same identity + same hash = `skipped` no-op.
+- Same identity + different hash = `replaced`: delete its `sale_line` and
+  `report_summary` rows, update `report` metadata, insert the new rows, in one
+  transaction.
+- A new identity is a `loaded` insert.
+- The whole load runs inside `with conn.transaction():`. A failure rolls back.
+- Concurrent loads of one date are serialised with an advisory xact lock.
+- `BARKEEP_VENUE_ALIASES` (`"54011=Bay_Horse_Tavern[,from=to]"`) is applied after
+  parsing and before identity: a manual web export names the venue, the
+  scheduled attachment names the location id. Explicit configuration only; the
+  parser still reports the filename venue verbatim. Malformed aliases,
+  self-maps, and cycles raise `LoaderError`.
 
 ### 13.3 Row identity
-
-- A row's natural key is
-  `(item_name, sales_category, menu_group)` within one report. This is enforced
-  by `core.sales_row` and by the parser, which raises `IntegrityError` on
-  duplicates within one file.
+- A line's natural key is `order_item_id` within one report, enforced by
+  `core.sale_line` and by the parser, which raises `IntegrityError` on
+  duplicates.
 
 ### 13.4 Ingest log
-
-- `core.ingest_log` is append-only and records every attempt with status
-  `loaded`, `replaced`, `skipped`, or `failed`, plus filename, hash, parser
-  version, and optional message.
-- `load_directory` continues after a failure, recording each failure via
-  `record_failure` instead of aborting the batch.
+- `core.ingest_log` is append-only: `loaded`, `replaced`, `skipped`, `failed`,
+  plus filename, hash, parser version, and optional message.
+- `load_directory` continues after a failure, recording each via
+  `record_failure`. It ignores the retired weekly filename format.
 
 ### 13.5 Migrations
-
-- Numbered SQL files in `sql/` applied in filename order by
+- Numbered SQL files in `sql/`, applied in filename order by
   `barkeep.loader.migrate`. Applied filenames are recorded in
   `public.schema_migrations`; each file runs in its own transaction.
-- No Alembic. Add a new numbered `NNN_*.sql` file for each schema change; never
-  edit an already-applied migration.
-- The default SQL directory assumes a `src/` checkout. In a non-editable
-  install (the Docker image) set `BARKEEP_SQL_DIR` to the copied `sql/` path.
+- No Alembic. Add a new numbered file per change; never edit an applied one.
+- `BARKEEP_SQL_DIR` overrides the SQL directory in a non-editable install.
 
 ## 14. Schema and analytics views
 
-- `sql/001_schema.sql` defines `core.report`, `core.sales_row`,
-  `core.report_summary`, `core.ingest_log`, plus constraints:
-  - `report_period_unique (venue, period_start, period_end)`
-  - `sales_row_natural_key (report_id, item_name, sales_category, menu_group)`
-  - `sales_row_arithmetic` (`gross_sales - item_discounts - bill_discounts =
-    net_sales`)
-  - `days_covered = (period_end - period_start) + 1`
-- `sql/002_views.sql` defines the BI contract in the `analytics` schema:
-  `v_sales_current`, `v_weekly_totals`, `v_weekly_item`, `v_weekly_category`,
-  `v_item_catalog`.
-- BI tools (Metabase first) must consume `analytics.*` views only, never
-  `core.*` base tables. A read-only role for BI is preferred over granting write
-  access.
-- `v_sales_current` exposes both `menu_group_raw` (verbatim, may contain a
-  newline) and `menu_group` (whitespace runs collapsed for display). Keep both.
-- Dashboard logic must stay portable: any aggregation worth reusing belongs in a
-  view, not in a single BI tool's saved question.
+- `sql/003_daily_sales.sql` drops the weekly views/tables and creates
+  `core.report`, `core.sale_line`, `core.report_summary`, aligns
+  `core.ingest_log` on `business_date`, creates the `analytics_reader` role, and
+  defines the analytics views.
+- Constraints: `report_business_date_unique (venue, business_date)`;
+  `sale_line_order_item_unique (report_id, order_item_id)`.
+- `analytics` is the public contract; `core` is private. `analytics_reader` gets
+  `USAGE` on `analytics` and `SELECT` on all its tables, and no access to
+  `core`.
+- Views: `v_sale_line`, `v_daily_total`, `v_daily_item`, `v_daily_category`,
+  `v_daily_server`, `v_hourly_sales`, `v_order`, `v_weekly_totals`,
+  `v_weekly_item`, `v_monthly_totals`, `v_monthly_item`, `v_item_catalog`,
+  `v_item_name_history`. See `docs/analytics-contract.md`.
+- Only `v_sale_line` includes fee and voided lines. Every aggregate excludes
+  both.
+- Weekly rollups use Sunday–Saturday weeks; completeness is based on loaded
+  reports, never `current_date`. Monthly rollups use calendar months and the
+  same rule.
+- Dashboard logic worth reusing belongs in a view, not in a BI tool.
 
 ## 15. Email ingestion
 
 - `src/barkeep/ingest/` polls the report mailbox over IMAP and loads CSV
-  attachments through the loader. The parser stays unaware of email.
-- `attachments.extract_csv_attachments` accepts only `*.csv` filenames
-  containing `SalesByMenuItem`; other attachments are ignored.
+  attachments through the loader.
+- `attachments.is_report_attachment` accepts filenames matching the daily
+  filename contract; other attachments are ignored.
 - `imap.run_once` selects the configured mailbox/label and searches by
-  sender/subject/`SINCE` — **never** by read state. A report must still be found
-  after someone opens it in a mail client; duplicate protection comes from the
-  loader's content hash.
-- Connections use `ssl.create_default_context()`; never rely on `imaplib`'s
-  default context, which does not verify certificates.
-- `IMAP_SENDER` is required. It is both a server-side search filter and a
-  post-fetch From allowlist (full address, or a bare domain). Messages whose
-  From does not match are skipped untouched. This prevents unsolicited mail to
-  the alias from injecting or replacing reports.
-- Messages without a report attachment are left untouched, including their
-  read/unread state. Never mark unrelated mail as seen.
-- A report message is marked `\Seen` only after all its attachments load
-  without failure. Failures are recorded in `core.ingest_log` and the message is
-  left unread for retry.
-- Use a dedicated label/folder (`IMAP_MAILBOX`, e.g. `SalesReports`) rather than
-  `INBOX`, so the poller only ever sees report mail.
-- Configuration comes from `IMAP_HOST`, `IMAP_USER` (the real account, not the
-  alias), `IMAP_PASSWORD` or `IMAP_PASSWORD_FILE`, `IMAP_MAILBOX`, required
-  `IMAP_SENDER`, optional `IMAP_SUBJECT`, and `IMAP_SINCE_DAYS` (see
-  `.env.example`). Use an app password on a dedicated mailbox; never commit
-  credentials.
-- The poller is a single pass (`run_once`). Schedule it externally — daily is
-  recommended so a late or missed report self-heals on the next run.
-- Silence is not success. An empty search prints a `note:` naming the mailbox
-  and the window, and the CLI prints a `warning:` when the newest loaded period
-  ended more than ten days ago. Neither changes the exit status (an empty
-  mailbox is legal), because the failure they catch — a Gmail filter that
-  stopped applying the label — would otherwise be indistinguishable from a
-  quiet week.
+  sender/subject/`SINCE` — **never** by read state.
+- Connections use `ssl.create_default_context()`.
+- `IMAP_SENDER` is required; it is both a server-side filter and a post-fetch
+  From allowlist. Non-matching mail is skipped untouched.
+- Messages without a report attachment are left untouched.
+- A report message is marked `\Seen` only after all attachments load without
+  failure; failures are logged and left unread.
+- Use a dedicated label (`IMAP_MAILBOX`), not `INBOX`.
+- Config: `IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD` or `IMAP_PASSWORD_FILE`,
+  `IMAP_MAILBOX`, required `IMAP_SENDER`, optional `IMAP_SUBJECT`,
+  `IMAP_SINCE_DAYS`.
+- Single pass (`run_once`); schedule externally, daily recommended.
+- Silence is not success: an empty search prints a `note:`; the CLI warns when
+  the newest loaded business date is more than three days old. Neither changes
+  the exit status.
 
 ## 16. Deployment
 
-Deployment target is an always-on Linux host running Docker Compose.
-
-- `Dockerfile` installs the package with the `loader` extra, copies `sql/` and
-  `scripts/`, sets `BARKEEP_SQL_DIR=/app/sql`, and runs as an unprivileged user.
-- `compose.yaml` is production-shaped: `db` publishes no port, `metabase` is
-  bound to loopback and stores its app data in the `metabase` database, and
-  `migrate`, `ingest`, and `backfill` sit behind the `ingest` profile, so
-  `docker compose up -d` starts only the database and Metabase.
-- Metabase is pinned to an exact version tag, never `latest`. A new version
-  migrates its application database in place and cannot be downgraded, so an
-  upgrade is a deliberate edit made after a backup, never a side effect of a
-  pull.
-- Metabase's AI features call an OpenAI-compatible endpoint, and refuse any
-  private address unless `MB_LLM_ALLOWED_NETWORKS` says otherwise. The variable
-  is passed through from `.env` and empty by default, so a LAN model is an
-  explicit opt-in; use `allow-private`, never `allow-all`, which would also
-  permit loopback. Changing it requires recreating the container, since it is
-  read from the environment at start.
-- `compose.dev.yaml` is a workstation override that publishes Postgres for
-  host-run tools and tests. Production uses `compose.yaml` alone.
-- `deploy/compose.lan.yaml` is the production override for a host with a reverse
-  proxy: it attaches `metabase` to the external `edge` Docker network so a proxy
-  in another Compose project can reach `metabase:3000`. It publishes nothing new;
-  the loopback port stays for SSH tunnels. The proxy itself is host
-  infrastructure and lives in a separate repository
-  (`derekmiller/homelab`, at `hosts/roadkill/`), which also holds the Tinfoil
-  inference proxy Metabase can use for its AI features — pinned to an exact
-  version and run as its own Compose project, never a service in `compose.yaml`.
-  This package names the `edge` network and nothing else: no Caddyfile, no proxy
-  Compose file, no edge files. A change there must not require a change here.
-- `ingest` runs migrations then one poll pass and exits. Trigger it daily from a
-  host timer; `deploy/barkeep-ingest.service` and `.timer` are samples. Do not
-  add an in-container sleep loop.
-- `deploy/barkeep-backup.service` and `.timer` run `scripts/backup.sh`:
-  `docker compose exec` `pg_dump`, gzip, then verify (non-empty, valid gzip, ends
-  with pg_dump's completion marker) before rotating. A failed backup must never
-  delete the last good copy. Off-box copying is optional rsync via
-  `/etc/barkeep/backup.env`; a dump on the same disk is not a backup.
-- `scripts/preflight.sh` is the read-only host check (distro, systemd, Docker,
-  Compose v2, docker group, ports 80/443, memory, disk, NTP). It exits nonzero
-  only for conditions that make the deployment impossible.
-- `backfill` mounts `data/raw` read-only and runs `scripts/backfill.py` for the
-  initial load. It applies migrations first.
-- Secrets: the IMAP app password is a Compose secret mounted at
-  `/run/secrets/imap_password` and read via `IMAP_PASSWORD_FILE`. The DSN can be
-  supplied via `DATABASE_URL` or `DATABASE_URL_FILE`. Secret files are
-  gitignored and never passed on the command line. File secrets are bind-mounted
-  on Linux, so the host owner and mode are what the container sees: the image
-  runs as UID 10001, so `imap_password` must be `10001:10001` mode `400` and the
-  `640`/group recipe does not work. The value must also be exactly 16 bytes — a
-  trailing newline or Google's four-group display with spaces fails identically
-  to a revoked password.
-- Container `DATABASE_URL` uses the Compose service name `db`, not `localhost`.
+- Target: always-on Linux host running Docker Compose.
+- `Dockerfile` installs the `loader` extra, copies `sql/` and `scripts/`, sets
+  `BARKEEP_SQL_DIR=/app/sql`, runs unprivileged.
+- `compose.yaml` is the data platform: `db` publishes no port; `migrate`,
+  `ingest`, and `backfill` sit behind the `ingest` profile, so `up -d` starts
+  only the database.
+- `compose.metabase.yaml` is the **optional** BI stack (`metabase-db-init` +
+  `metabase`). Start it alongside `compose.yaml` only when Metabase is wanted.
+  Switching BI tools means not starting this file, not changing the schema.
+- Metabase is pinned to an exact version tag, never `latest`; a new version
+  migrates its application database in place. Upgrade deliberately after a
+  backup.
+- `MB_LLM_ALLOWED_NETWORKS` is passed through from `.env`, empty by default. Use
+  `allow-private`, never `allow-all`.
+- `compose.dev.yaml` publishes Postgres for host tools and tests.
+- `deploy/compose.metabase.lan.yaml` attaches `metabase` to the external `edge`
+  network for a reverse proxy in another Compose project. It publishes nothing
+  new; loopback stays for SSH tunnels. The proxy and the related inference proxy
+  live in `derekmiller/homelab`, not here.
+- `ingest` runs migrations then one poll pass and exits; trigger daily from a
+  host timer (`deploy/barkeep-ingest.service`/`.timer`). No in-container loop.
+- `scripts/backup.sh` dumps only the `barkeep` database, verifies the gzip and
+  pg_dump completion marker before rotating; a failed backup never deletes the
+  last good copy. Off-box rsync is optional.
+- `scripts/preflight.sh` is the read-only host check.
+- `backfill` mounts `data/raw` read-only and runs `scripts/backfill.py` after
+  migrations; weekly files are skipped.
+- Secrets: the IMAP app password is a Compose secret at
+  `/run/secrets/imap_password` read via `IMAP_PASSWORD_FILE`. The DSN via
+  `DATABASE_URL` or `DATABASE_URL_FILE`. Secret files are gitignored and never
+  passed on the command line. The image runs as UID 10001, so a file secret must
+  be `10001:10001` mode `400`. The app password is exactly 16 bytes.
+- Container `DATABASE_URL` uses the Compose service name `db`.
 
 ## 17. Explicitly out of scope
 
 Do not write, suggest, or scaffold any of:
-- rename detection, fuzzy matching, alias tables (handled later by a curated
-  alias table, outside this project)
+- rename detection, fuzzy matching, or automatic alias tables (the stable
+  `item_id` makes them unnecessary; `v_item_name_history` is for humans)
+- fee-specific analytics views; fees live only in `v_sale_line`
 - Metabase dashboard definitions checked into this repo, or any BI-tool-specific
   query logic that belongs in a view
-- always-running ingest daemons or in-process schedulers; use an external timer
+- always-running ingest daemons or in-process schedulers
 - backfilling via HTTP calls to TouchBistro itself
 - vendor-prefixed identifiers (`touchbistro_*`, `pos_parser`)
+- currency or timezone columns; the assumptions are documented, not modeled
 
 If a task seems to need one of these, stop and ask.

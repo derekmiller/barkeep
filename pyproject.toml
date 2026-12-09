@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "barkeep"
 version = "0.1.0"
-description = "Parse TouchBistro SalesByMenuItem CSV exports and load them into Postgres."
+description = "Parse TouchBistro daily detailed-sales CSV exports and load them into Postgres."
 requires-python = ">=3.11"
 dependencies = []
 

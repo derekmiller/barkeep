@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -20,12 +22,14 @@ from barkeep.loader import (
     load_file,
 )
 from barkeep.loader.errors import ReportRejected
+from barkeep.parser import HEADER
 
 pytestmark = pytest.mark.db
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
-WEEKLY_FILENAME = "Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv"
-DAILY_FILENAME = "Example_Venue-SalesByMenuItem-2026-11-15-2026-11-15.csv"
+CLEAN_FILENAME = "Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv"
+EDGE_FILENAME = "Example_Venue-DetailedSales-2026-11-18-2026-11-18.csv"
+LEGACY_FILENAME = "Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv"
 
 
 @pytest.fixture()
@@ -52,26 +56,31 @@ def conn():
         admin.close()
 
 
-def _weekly_bytes() -> bytes:
-    return (FIXTURES / WEEKLY_FILENAME).read_bytes()
+def _clean_bytes() -> bytes:
+    return (FIXTURES / CLEAN_FILENAME).read_bytes()
+
+
+def _edge_bytes() -> bytes:
+    return (FIXTURES / EDGE_FILENAME).read_bytes()
 
 
 def test_load_is_idempotent_and_replaces_revisions(conn: psycopg.Connection) -> None:
-    data = _weekly_bytes()
+    data = _clean_bytes()
 
-    first = load_file(conn, data, WEEKLY_FILENAME)
+    first = load_file(conn, data, CLEAN_FILENAME)
     assert first.status == "loaded"
 
-    second = load_file(conn, data, WEEKLY_FILENAME)
+    second = load_file(conn, data, CLEAN_FILENAME)
     assert second.status == "skipped"
 
-    # Different bytes for the same period replace the report atomically.
-    replacement = data.replace(b'"3.33%"', b'"3.34%"')
-    third = load_file(conn, replacement, WEEKLY_FILENAME)
+    # Different bytes for the same business date replace the report atomically.
+    replacement = data.replace(b"Pat", b"Pat2")
+    assert replacement != data
+    third = load_file(conn, replacement, CLEAN_FILENAME)
     assert third.status == "replaced"
 
     assert conn.execute("SELECT count(*) FROM core.report").fetchone()[0] == 1
-    assert conn.execute("SELECT count(*) FROM core.sales_row").fetchone()[0] == 10
+    assert conn.execute("SELECT count(*) FROM core.sale_line").fetchone()[0] == 5
     assert (
         conn.execute("SELECT count(*) FROM core.report_summary").fetchone()[0]
         == 1
@@ -85,25 +94,24 @@ def test_load_is_idempotent_and_replaces_revisions(conn: psycopg.Connection) -> 
     assert statuses == ["loaded", "skipped", "replaced"]
 
 
-def test_views_expose_expected_totals_and_clean_menu_group(
-    conn: psycopg.Connection,
-) -> None:
-    load_file(conn, _weekly_bytes(), WEEKLY_FILENAME)
+def test_views_expose_totals_and_clean_menu_group(conn: psycopg.Connection) -> None:
+    load_file(conn, _edge_bytes(), EDGE_FILENAME)
 
-    units, gross, net = conn.execute(
+    quantity, pre_tax, orders = conn.execute(
         """
-        SELECT SUM(units), SUM(gross_sales), SUM(net_sales)
-        FROM analytics.v_sales_current
+        SELECT quantity, pre_tax_amount, orders
+        FROM analytics.v_daily_total
         """
     ).fetchone()
-    assert units == Decimal("55.00")
-    assert gross == Decimal("1502.56")
-    assert net == Decimal("1489.56")
+    # The fee line and the voided line are excluded.
+    assert quantity == Decimal("1180.00")
+    assert pre_tax == Decimal("1185.66")
+    assert orders == 3
 
     raw_group, clean_group = conn.execute(
         """
         SELECT menu_group_raw, menu_group
-        FROM analytics.v_sales_current
+        FROM analytics.v_sale_line
         WHERE item_name = 'Gamma Soda' AND menu_group_raw LIKE %s
         """,
         ("%Important%",),
@@ -113,16 +121,87 @@ def test_views_expose_expected_totals_and_clean_menu_group(
     assert '"Important" Beers & Seltzers' == clean_group
 
 
-def test_non_weekly_report_is_rejected(conn: psycopg.Connection) -> None:
-    data = (FIXTURES / DAILY_FILENAME).read_bytes()
+def test_fee_and_void_lines_remain_in_the_line_view(conn: psycopg.Connection) -> None:
+    load_file(conn, _edge_bytes(), EDGE_FILENAME)
 
-    with pytest.raises(LoaderError, match="full Sunday-Saturday week"):
-        load_file(conn, data, DAILY_FILENAME)
+    assert conn.execute("SELECT count(*) FROM analytics.v_sale_line").fetchone()[0] == 5
+    assert (
+        conn.execute(
+            "SELECT count(*) FROM analytics.v_sale_line WHERE sales_category = 'Fees'"
+        ).fetchone()[0]
+        == 1
+    )
+    assert (
+        conn.execute(
+            "SELECT count(*) FROM analytics.v_sale_line WHERE is_voided"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+def test_order_server_and_hourly_views(conn: psycopg.Connection) -> None:
+    load_file(conn, _edge_bytes(), EDGE_FILENAME)
+
+    assert conn.execute("SELECT count(*) FROM analytics.v_order").fetchone()[0] == 3
+    servers = dict(
+        conn.execute(
+            "SELECT server, orders FROM analytics.v_daily_server ORDER BY server"
+        ).fetchall()
+    )
+    assert servers == {"A, Sam": 1, "B, Jo": 2}
+
+    hours = dict(
+        conn.execute(
+            "SELECT service_hour, orders FROM analytics.v_hourly_sales ORDER BY service_hour"
+        ).fetchall()
+    )
+    assert hours == {18: 1, 20: 1, 25: 1}
+
+
+def test_weekly_and_monthly_rollups_report_completeness(
+    conn: psycopg.Connection,
+) -> None:
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    week = conn.execute(
+        "SELECT week_start, week_end, days_with_reports, is_complete_week "
+        "FROM analytics.v_weekly_totals"
+    ).fetchone()
+    assert str(week[0]) == "2026-11-15"
+    assert str(week[1]) == "2026-11-21"
+    assert week[2] == 1
+    assert week[3] is False
+
+    month = conn.execute(
+        "SELECT month_start, month_end, days_with_reports, is_complete_month "
+        "FROM analytics.v_monthly_totals"
+    ).fetchone()
+    assert str(month[0]) == "2026-11-01"
+    assert str(month[1]) == "2026-11-30"
+    assert month[2] == 1
+    assert month[3] is False
+
+
+def test_item_catalog_and_history(conn: psycopg.Connection) -> None:
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    assert conn.execute("SELECT count(*) FROM analytics.v_item_catalog").fetchone()[0] == 5
+    name = conn.execute(
+        "SELECT item_name FROM analytics.v_item_catalog WHERE item_id = '222'"
+    ).fetchone()[0]
+    assert name == "Caf\u00e9 Blanco"
+
+    first, last = conn.execute(
+        "SELECT first_seen, last_seen FROM analytics.v_item_name_history "
+        "WHERE item_id = '222'"
+    ).fetchone()
+    assert str(first) == "2026-11-17"
+    assert str(last) == "2026-11-17"
 
 
 def _without_summary(data: bytes) -> bytes:
     lines = data.decode("utf-8").splitlines(keepends=True)
-    kept = [line for line in lines if not line.startswith('"REPORT SUMMARY')]
+    kept = [line for line in lines if not line.startswith("REPORT SUMMARY")]
     assert len(kept) == len(lines) - 1
     return "".join(kept).encode("utf-8")
 
@@ -130,22 +209,20 @@ def _without_summary(data: bytes) -> bytes:
 def test_report_without_summary_is_rejected_and_not_loaded(
     conn: psycopg.Connection,
 ) -> None:
-    # A file cut off cleanly between rows parses; without the summary nothing
-    # can tell a short week from a complete one, so it must not be published.
-    data = _without_summary(_weekly_bytes())
+    data = _without_summary(_clean_bytes())
 
     with pytest.raises(ReportRejected, match="no REPORT SUMMARY") as excinfo:
-        load_file(conn, data, WEEKLY_FILENAME)
+        load_file(conn, data, CLEAN_FILENAME)
 
     assert excinfo.value.content_sha256 == hashlib.sha256(data).hexdigest()
-    assert str(excinfo.value.period_start) == "2026-11-08"
+    assert str(excinfo.value.business_date) == "2026-11-17"
     assert conn.execute("SELECT count(*) FROM core.report").fetchone()[0] == 0
 
 
 def test_summaryless_file_in_a_directory_is_logged_as_failed(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
-    (tmp_path / WEEKLY_FILENAME).write_bytes(_without_summary(_weekly_bytes()))
+    (tmp_path / CLEAN_FILENAME).write_bytes(_without_summary(_clean_bytes()))
 
     results = load_directory(conn, tmp_path)
 
@@ -158,26 +235,23 @@ def test_summaryless_file_in_a_directory_is_logged_as_failed(
     assert "no REPORT SUMMARY" in message
 
 
-def test_non_weekly_rejection_carries_the_report_identity(
-    conn: psycopg.Connection,
+def test_legacy_weekly_files_are_ignored_by_directory_loads(
+    conn: psycopg.Connection, tmp_path: Path
 ) -> None:
-    data = (FIXTURES / DAILY_FILENAME).read_bytes()
+    (tmp_path / LEGACY_FILENAME).write_bytes(_clean_bytes())
+    (tmp_path / CLEAN_FILENAME).write_bytes(_clean_bytes())
 
-    with pytest.raises(ReportRejected) as excinfo:
-        load_file(conn, data, DAILY_FILENAME)
+    results = load_directory(conn, tmp_path)
 
-    rejected = excinfo.value
-    assert rejected.venue == "Example_Venue"
-    assert str(rejected.period_start) == "2026-11-15"
-    assert str(rejected.period_end) == "2026-11-15"
-    assert rejected.content_sha256 == hashlib.sha256(data).hexdigest()
+    assert [result.filename for result in results] == [CLEAN_FILENAME]
+    assert [result.status for result in results] == ["loaded"]
 
 
 def test_directory_scan_accepts_uppercase_suffix(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
     # Email ingestion accepts *.CSV; a directory scan must not silently skip it.
-    (tmp_path / f"{WEEKLY_FILENAME[:-4]}.CSV").write_bytes(_weekly_bytes())
+    (tmp_path / f"{CLEAN_FILENAME[:-4]}.CSV").write_bytes(_clean_bytes())
 
     results = load_directory(conn, tmp_path)
 
@@ -190,15 +264,15 @@ def test_location_id_and_venue_name_share_one_identity(
 ) -> None:
     # The scheduled email names the TouchBistro location id; a manual web export
     # names the venue. Both describe one bar and must not become two reports.
-    data = _weekly_bytes()
+    data = _clean_bytes()
     aliases = {"54011": "Example_Venue"}
-    aliased_filename = WEEKLY_FILENAME.replace("Example_Venue", "54011")
+    aliased_filename = CLEAN_FILENAME.replace("Example_Venue", "54011")
 
     first = load_file(conn, data, aliased_filename, venue_aliases=aliases)
     assert first.status == "loaded"
     assert first.venue == "Example_Venue"
 
-    second = load_file(conn, data, WEEKLY_FILENAME, venue_aliases=aliases)
+    second = load_file(conn, data, CLEAN_FILENAME, venue_aliases=aliases)
     assert second.status == "skipped"
 
     venues = [
@@ -206,16 +280,16 @@ def test_location_id_and_venue_name_share_one_identity(
     ]
     assert venues == ["Example_Venue"]
     assert conn.execute("SELECT count(*) FROM core.report").fetchone()[0] == 1
-    assert conn.execute("SELECT count(*) FROM core.sales_row").fetchone()[0] == 10
+    assert conn.execute("SELECT count(*) FROM core.sale_line").fetchone()[0] == 5
 
 
 def test_venue_aliases_are_read_from_the_environment(
     conn: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BARKEEP_VENUE_ALIASES", "54011=Example_Venue")
-    aliased_filename = WEEKLY_FILENAME.replace("Example_Venue", "54011")
+    aliased_filename = CLEAN_FILENAME.replace("Example_Venue", "54011")
 
-    result = load_file(conn, _weekly_bytes(), aliased_filename)
+    result = load_file(conn, _clean_bytes(), aliased_filename)
 
     assert result.venue == "Example_Venue"
     assert conn.execute("SELECT venue FROM core.report").fetchone()[0] == (
@@ -227,16 +301,16 @@ def test_directory_load_canonicalises_and_logs_failures_by_canonical_venue(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
     aliases = {"54011": "Example_Venue"}
-    weekly = WEEKLY_FILENAME.replace("Example_Venue", "54011")
-    daily = DAILY_FILENAME.replace("Example_Venue", "54011")
-    (tmp_path / weekly).write_bytes(_weekly_bytes())
-    (tmp_path / daily).write_bytes((FIXTURES / DAILY_FILENAME).read_bytes())
+    clean = CLEAN_FILENAME.replace("Example_Venue", "54011")
+    broken = EDGE_FILENAME.replace("Example_Venue", "54011")
+    (tmp_path / clean).write_bytes(_clean_bytes())
+    (tmp_path / broken).write_bytes(_without_summary(_edge_bytes()))
 
     results = load_directory(conn, tmp_path, venue_aliases=aliases)
 
     assert {result.filename: result.status for result in results} == {
-        weekly: "loaded",
-        daily: "failed",
+        clean: "loaded",
+        broken: "failed",
     }
     venues, statuses = zip(
         *conn.execute(
@@ -247,22 +321,62 @@ def test_directory_load_canonicalises_and_logs_failures_by_canonical_venue(
     assert set(statuses) == {"loaded", "failed"}
 
 
-OVERFLOW_REPORT = (
-    "Menu Item,Sales Category,Menu Group,Menu Item Void Quantity,Voids,"
-    "Menu Item Quantity,Gross Sales,Item Discounts,Bill Discounts,Net Sales,"
-    "Menu Item Quantity (Refunds),Refund Amount (Net Sales),Sales Percentage,"
-    "Total Tax\n"
-    "Overflow Item,Alcohol,Wells,0.00,0.00,100000000000000.00,10.00,0.00,0.00,"
-    "10.00,0.00,0.00,100.00%,0.00\n"
-    "REPORT SUMMARY (1 entries),,,0.00,0.00,100000000000000.00,10.00,0.00,0.00,"
-    "10.00,0.00,0.00,100.00%,0.00\n"
-)
+def _single_row_csv(quantity: str) -> bytes:
+    values = {
+        "Sales Category": "Alcohol",
+        "Menu Group": "Wells",
+        "Menu Group ID": "g",
+        "Menu Item": "Overflow Item",
+        "Menu Item ID": "i",
+        "Quantity": quantity,
+        "Order Item ID": "oi",
+        "Text Modifier Amount": "0.00",
+        "Pre-tax Amount": "10.00",
+        "Total Amount": "10.00",
+        "Item Discounts": "0.00",
+        "Bill Discounts": "0.00",
+        "Base Price": "10.00",
+        "Actual Cost": "0.00",
+        "Total Tax": "0.00",
+        "Is Menu Item Modifier": "No",
+        "Is Voided": "No",
+        "Course Number": "0",
+        "Default Course Number": "0",
+        "Paid Time": "2026-11-17 20:00",
+        "Order ID": "o",
+        "Bill Number": "b",
+        "Server": "S",
+        "Section Name": "No Section",
+        "Order Type": "Bar Tab",
+    }
+    row = [values.get(name, "") for name in HEADER]
+    summary_values = {
+        "Sales Category": "REPORT SUMMARY (1 entries)",
+        "Quantity": quantity,
+        "Text Modifier Amount": "0.00",
+        "Pre-tax Amount": "10.00",
+        "Total Amount": "10.00",
+        "Item Discounts": "0.00",
+        "Bill Discounts": "0.00",
+        "Base Price": "10.00",
+        "Actual Cost": "0.00",
+        "Total Tax": "0.00",
+    }
+    summary = [summary_values.get(name, "") for name in HEADER]
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerows([list(HEADER), row, summary])
+    return buffer.getvalue().encode("utf-8")
 
 
 def test_database_errors_surface_as_loader_error(conn: psycopg.Connection) -> None:
-    # Units exceed numeric(14,2); the driver error must not escape raw.
+    # Quantity exceeds numeric(14,2); the driver error must not escape raw.
     with pytest.raises(LoaderError, match="database error"):
-        load_file(conn, OVERFLOW_REPORT.encode("utf-8"), WEEKLY_FILENAME)
+        load_file(
+            conn,
+            _single_row_csv("100000000000000.00"),
+            CLEAN_FILENAME,
+        )
 
 
 def test_connect_failure_surfaces_as_loader_error() -> None:
@@ -283,29 +397,29 @@ def test_connect_without_a_dsn_explains_the_configuration(
 def test_failed_load_logs_hash_and_identity(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
-    daily = (FIXTURES / DAILY_FILENAME).read_bytes()
-    (tmp_path / DAILY_FILENAME).write_bytes(daily)
+    (tmp_path / EDGE_FILENAME).write_bytes(_without_summary(_edge_bytes()))
 
     load_directory(conn, tmp_path)
 
-    venue, period_start, period_end, digest, version = conn.execute(
+    venue, business_date, digest, version = conn.execute(
         """
-        SELECT venue, period_start, period_end, content_sha256, parser_version
+        SELECT venue, business_date, content_sha256, parser_version
         FROM core.ingest_log WHERE status = 'failed'
         """
     ).fetchone()
 
     assert venue == "Example_Venue"
-    assert str(period_start) == "2026-11-15"
-    assert str(period_end) == "2026-11-15"
-    assert digest == hashlib.sha256(daily).hexdigest()
+    assert str(business_date) == "2026-11-18"
+    assert digest == hashlib.sha256(
+        _without_summary(_edge_bytes())
+    ).hexdigest()
     assert version
 
 
 def test_unparseable_load_still_logs_its_hash(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
-    (tmp_path / WEEKLY_FILENAME).write_bytes(b"not,a,report\n")
+    (tmp_path / CLEAN_FILENAME).write_bytes(b"not,a,report\n")
 
     load_directory(conn, tmp_path)
 
@@ -325,33 +439,45 @@ def test_failure_with_unparseable_filename_logs_hash_but_no_identity(
 
     load_directory(conn, tmp_path)
 
-    digest, venue, period_start = conn.execute(
+    digest, venue, business_date = conn.execute(
         """
-        SELECT content_sha256, venue, period_start
+        SELECT content_sha256, venue, business_date
         FROM core.ingest_log WHERE status = 'failed'
         """
     ).fetchone()
 
     assert digest == hashlib.sha256(b"not,a,report\n").hexdigest()
     assert venue is None
-    assert period_start is None
+    assert business_date is None
 
 
 def test_load_directory_continues_after_failure(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
-    (tmp_path / WEEKLY_FILENAME).write_bytes(_weekly_bytes())
-    (tmp_path / DAILY_FILENAME).write_bytes(
-        (FIXTURES / DAILY_FILENAME).read_bytes()
-    )
+    (tmp_path / CLEAN_FILENAME).write_bytes(_clean_bytes())
+    (tmp_path / EDGE_FILENAME).write_bytes(_without_summary(_edge_bytes()))
 
     results = load_directory(conn, tmp_path)
     statuses = {result.filename: result.status for result in results}
 
-    assert statuses[WEEKLY_FILENAME] == "loaded"
-    assert statuses[DAILY_FILENAME] == "failed"
-    assert conn.execute("SELECT count(*) FROM core.sales_row").fetchone()[0] == 10
-    failed = conn.execute(
-        "SELECT count(*) FROM core.ingest_log WHERE status = 'failed'"
-    ).fetchone()[0]
-    assert failed == 1
+    assert statuses[CLEAN_FILENAME] == "loaded"
+    assert statuses[EDGE_FILENAME] == "failed"
+    assert conn.execute("SELECT count(*) FROM core.sale_line").fetchone()[0] == 5
+
+
+def test_analytics_reader_can_read_views_but_not_core(
+    conn: psycopg.Connection,
+) -> None:
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    with conn.transaction():
+        conn.execute("SET LOCAL ROLE analytics_reader")
+        count = conn.execute(
+            "SELECT count(*) FROM analytics.v_sale_line"
+        ).fetchone()[0]
+    assert count == 5
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE analytics_reader")
+            conn.execute("SELECT count(*) FROM core.report")

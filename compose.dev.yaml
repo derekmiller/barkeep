@@ -1,6 +1,8 @@
 # Development override for a workstation (e.g. macOS).
 #
-#   docker compose -f compose.yaml -f compose.dev.yaml up -d db metabase
+#   docker compose -f compose.yaml -f compose.dev.yaml up -d db
+#   docker compose -f compose.yaml -f compose.metabase.yaml \
+#     -f compose.dev.yaml up -d db metabase
 #
 # Production uses compose.yaml alone, which does not publish Postgres.
 services:
