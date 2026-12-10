@@ -4,10 +4,10 @@ Documentation=file:/opt/barkeep/deploy/README.md
 
 [Timer]
 # Local time of the host (systemd reads the system timezone). TouchBistro mails
-# the closed week on Sunday shortly after 07:00, so the run sits behind that and
-# the week lands the same morning. Daily rather than Sunday-only because a late
-# or missing report is then caught on the next firing instead of a week later;
-# the poller is idempotent, so the other six runs are no-ops.
+# one business day per report, after that day closes, so 07:30 is behind the
+# overnight send and ahead of the morning. Daily because the report is daily: a
+# late or missing one is caught on the next firing instead of being lost, and
+# the poller is idempotent, so a re-run of an already-loaded day is a no-op.
 OnCalendar=*-*-* 07:30:00
 RandomizedDelaySec=15min
 # Catch up after the host was off at the scheduled time. The poller is

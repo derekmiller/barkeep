@@ -156,7 +156,7 @@ Fill in `.env`. The values that matter in production:
 |---|---|
 | `IMAP_SENDER` | required; the From allowlist. Unsolicited mail to the alias cannot inject reports |
 | `IMAP_USER`, `IMAP_MAILBOX` | the real account and the dedicated label, never `INBOX` |
-| `BARKEEP_VENUE_ALIASES` | `54011=Bay_Horse_Tavern`. **Commented out in `.env.example`.** Without it the scheduled report's location id creates a second venue that double-counts every week |
+| `BARKEEP_VENUE_ALIASES` | `54011=Bay_Horse_Tavern`. **Commented out in `.env.example`.** Without it the scheduled report's location id creates a second venue that double-counts every day |
 | `POSTGRES_PASSWORD` | container credential; a distinct value here is cheap |
 | `DATABASE_URL` | only used by host-run tools; containers use the `db` service name |
 
@@ -347,12 +347,19 @@ HTTPS, not SSH: the repo is public and the host only pulls, so it needs no
 GitHub key. Updates work the same way, unauthenticated.
 
 Then trust Caddy's local CA on the devices you browse from, or every page warns.
-The public root certificate is tracked in the homelab repo at
-`hosts/roadkill/pki/caddy-root.crt`: take that copy rather than generating a new
-one, because dumping it into a checkout leaves an untracked duplicate next to the
-compose file, and the next CA rotation quietly produces a second, different one.
-On a fresh host where it is not tracked yet, read it out of the running container
-(by name, so there is no need to `cd` into the right Compose project):
+The homelab repo generates that certificate rather than tracking it:
+`hosts/roadkill/pki/make-bundle.sh` writes `pki/caddy-root.crt` — plus
+`pki/bundle.pem`, which is what containers trust — and prints its subject,
+expiry, and SHA-256. Run it on the host:
+
+```bash
+cd /opt/homelab/hosts/roadkill/pki && ./make-bundle.sh
+```
+
+Both files are gitignored on purpose: they belong to one CA on one host, and a
+committed copy would go stale the moment Caddy's data volume is rebuilt. If you
+would rather not keep a copy at all, read the root straight out of the running
+container (by name, so there is no need to `cd` into the right Compose project):
 
 ```bash
 docker exec edge-caddy-1 \
@@ -360,9 +367,9 @@ docker exec edge-caddy-1 \
 openssl x509 -in /tmp/caddy-root.crt -noout -subject -dates -fingerprint -sha256
 ```
 
-Copy `/tmp/caddy-root.crt` to the device you browse from, and check its
-fingerprint against the one in `hosts/roadkill/pki/README.md`. A mismatch means
-Caddy's data volume was recreated and every installed copy is stale.
+Copy that to the device you browse from and compare the fingerprint with the one
+`make-bundle.sh` printed. A mismatch means Caddy's data volume was recreated and
+every installed copy is stale.
 
 - macOS: double-click it, add to the **System** keychain, then set it to *Always
   Trust*.
@@ -378,6 +385,12 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://barkeep.roadkill.lan/api/heal
 `200` means DNS, TLS, the `edge` network, and Metabase all agree. A `502` means
 Caddy cannot reach `metabase:3000` — usually Metabase is not on the `edge`
 network, i.e. the stack was started without `./scripts/compose.sh`.
+
+That check is from a laptop. A *container* calling the same name needs two more
+pieces of homelab configuration — the name as a network alias on Caddy, and
+`pki/bundle.pem` as its CA bundle — because inside the bridge the name resolves
+to the host's own LAN IP and the hairpin is dropped. `hosts/roadkill/README.md`
+in that repo has both, under "Containers calling a `.lan` name".
 
 ## 6. Timers
 
@@ -401,9 +414,9 @@ journalctl -u barkeep-backup -n 20 --no-pager
 ```
 
 The ingest dry run should print a wall of `skipped: … (identical report already
-loaded)` — the backfill already holds every week the mailbox offers. That is the
+loaded)` — the backfill already holds every day the mailbox offers. That is the
 proof that search, sender filter, attachment extraction, and hash matching work
-against the real server. `loaded:` is a week the backfill missed; `failed:` names
+against the real server. `loaded:` is a day the backfill missed; `failed:` names
 a file; `error:` is a single line for a configuration or connection problem.
 
 Then enable:
@@ -416,10 +429,11 @@ systemctl list-timers 'barkeep-*'
 Ingest fires daily at 07:30 host time (catch-up after downtime via `Persistent`),
 backup at 03:30 with a randomised delay. `OnCalendar` is local time; add
 `TimeZone=` to a timer if the host runs UTC and you schedule in local time. The
-ingest hour must sit **after** the report mail arrives — TouchBistro sends it
-Sunday shortly after 07:00, and a timer that fires before it finds nothing new
-and defers the week by a day. Daily rather than Sunday-only, so a report that
-arrives late is picked up on the next firing rather than the next week.
+ingest hour must sit **after** the report mail arrives: TouchBistro mails one
+business day per report, after that day closes, so 07:30 is behind the overnight
+send. Daily because the report is daily — a late or missing day is caught on the
+next firing, and the content hash makes the re-run a no-op rather than a
+duplicate.
 
 On failure a unit retries at five-minute intervals, three attempts within two
 hours, then waits for the next daily firing — a revoked app password does not
@@ -649,7 +663,7 @@ this host; that is the trade for not running a model yourself.
 | `PermissionError: … '/data/raw'` | corpus not readable by the container's UID 10001; `sudo chmod -R a+rX data/raw` |
 | `No services to build` | `build` ran without `--profile ingest`; Compose skips profile-gated services |
 | Metabase AI: `host … is on a network Metabase is not allowed to connect to` | `MB_LLM_ALLOWED_NETWORKS=allow-private` in `.env`, then `up -d metabase` to recreate (not `restart`) |
-| Weeks doubled under two venues | `BARKEEP_VENUE_ALIASES` missing from the host `.env` |
+| Days doubled under two venues | `BARKEEP_VENUE_ALIASES` missing from the host `.env` |
 
 ## 11. Dependency updates
 

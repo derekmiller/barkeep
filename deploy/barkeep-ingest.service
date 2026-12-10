@@ -1,5 +1,5 @@
 [Unit]
-Description=Ingest TouchBistro weekly report from IMAP
+Description=Ingest TouchBistro daily report from IMAP
 Documentation=file:/opt/barkeep/deploy/README.md
 After=network-online.target docker.service
 Wants=network-online.target
