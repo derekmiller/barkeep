@@ -1,4 +1,4 @@
-"""Postgres loader for parsed weekly reports."""
+"""Postgres loader for parsed daily reports."""
 
 from __future__ import annotations
 

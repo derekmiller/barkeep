@@ -2,9 +2,10 @@
 #
 # Production compose entry point on roadkill.
 #
-# The LAN override is not optional there: without it Metabase is not attached to
-# the `edge` network the Caddy project reaches it through, and every request
-# becomes a 502. This exists so that flag cannot be forgotten.
+# The Metabase stack and its LAN override are not optional there: without them
+# Metabase is not attached to the `edge` network the Caddy project reaches it
+# through, and every request becomes a 502. This exists so those flags cannot be
+# forgotten.
 #
 #   ./scripts/compose.sh up -d
 #   ./scripts/compose.sh --profile ingest run --rm migrate
@@ -15,11 +16,16 @@
 #
 # Workstation commands name compose.dev.yaml explicitly instead: there is no
 # `edge` network on a laptop, so this script would fail there. The explicit form
-# `docker compose -f compose.yaml -f deploy/compose.lan.yaml ...` still works
-# and means exactly the same thing.
+# `docker compose -f compose.yaml -f compose.metabase.yaml \
+# -f deploy/compose.metabase.lan.yaml ...` still works and means exactly the
+# same thing.
 #
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-exec docker compose -f compose.yaml -f deploy/compose.lan.yaml "$@"
+exec docker compose \
+  -f compose.yaml \
+  -f compose.metabase.yaml \
+  -f deploy/compose.metabase.lan.yaml \
+  "$@"

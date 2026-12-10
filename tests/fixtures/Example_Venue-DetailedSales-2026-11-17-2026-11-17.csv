@@ -1,0 +1,7 @@
+Sales Category,Menu Group,Menu Group ID,Menu Item,Short Name (Menu item),Menu Item ID,UPC,Quantity,Course Number,Default Course Number,Order Item ID,Is Menu Item Modifier,Text Modifier Amount,Pre-tax Amount,Total Amount,Item Discounts,Bill Discounts,Is Voided,Base Price,Actual Cost,Paid Time,Sent Time,Order ID,Bill Number,Total Tax,Server,Table Name,Party Name,Section Name,Order Type
+Alcohol,On Tap,g-on-tap,Alpha Lager - Pint,,111,,2.00,0,0,A1,No,0.00,13.00,13.00,0.00,0.00,No,6.50,0.00,2026-11-17 19:10,,1001,5001,0.00,"A, Sam",,Pat,No Section,Bar Tab
+Food,Kitchen,g-kitchen,Café Blanco,,222,,1.00,0,0,B2,No,0.00,10.00,10.00,2.00,0.00,No,12.00,0.00,2026-11-17 19:15,,1001,5001,0.00,"A, Sam",,Pat,No Section,Dine-in
+NA Drinks,Non-Alcoholic,g-na,Splash Juice,,333,,1.00,,,C3,Yes,0.00,0.75,0.75,0.00,0.00,No,0.00,0.00,2026-11-18 00:30,,1002,5002,0.00,"B, Jo",,Lee,No Section,Dine-in
+NA Drinks,Non-Alcoholic,g-na,Gamma Soda,,444,,3.00,0,0,D4,No,0.00,9.00,9.00,0.00,0.00,No,3.00,0.00,2026-11-17 23:50,,1002,5002,0.00,"B, Jo",,Lee,No Section,Dine-in
+Alcohol,Wines,g-wines,Rye’s - Pint,,555,,1.00,0,0,E5,No,0.00,10.00,10.00,0.00,0.00,No,10.00,0.00,2026-11-17 21:00,,1003,5003,0.00,"A, Sam",,Kim,No Section,Bar Tab
+REPORT SUMMARY (5 entries),,,,,,,8.00,,,,,0.00,42.75,42.75,2.00,0.00,,31.50,0.00,,,,,0.00,,,,,

@@ -1,8 +1,8 @@
 """Canonical venue identities for reports whose filenames disagree.
 
 A manual export from the TouchBistro web UI names the venue
-(``Bay_Horse_Tavern-SalesByMenuItem-...``), while the scheduled email attachment
-names the location id (``54011-SalesByMenuItem-...``). Both describe one bar, so
+(``Bay_Horse_Tavern-DetailedSales-...``), while the scheduled email attachment
+names the location id (``54011-DetailedSales-...``). Both describe one bar, so
 the loader maps the id onto the name before it derives the report identity.
 
 The mapping is configuration, not inference: nothing here guesses that two names

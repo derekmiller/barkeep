@@ -1,15 +1,16 @@
 # barkeep
 
-Turns TouchBistro `SalesByMenuItem` CSV exports into queryable Postgres, so a
-bar's sales history can be charted in Metabase without anyone touching a
-spreadsheet.
+Turns TouchBistro `DetailedSales` daily CSV exports into queryable Postgres, so a
+bar's sales history can be charted in any BI tool without anyone touching a
+spreadsheet. Metabase is the recommended tool, but it is optional and lives in a
+separate Compose file.
 
 ```
 TouchBistro scheduled report (email, CSV attachment)
     -> barkeep.ingest      IMAP poller
-    -> barkeep.parser      pure CSV -> typed rows
+    -> barkeep.parser      pure CSV -> typed sale lines
     -> barkeep.loader      idempotent Postgres replace
-    -> analytics.* views
+    -> analytics.* views   BI contract
     -> Metabase / any other BI tool
 ```
 
@@ -25,18 +26,31 @@ Three packages, one direction of dependency:
 The TouchBistro format is confined to the parser's behaviour. It does not appear
 in package names, module names, or the public API.
 
+## Daily detail is the only pipeline
+
+The retired weekly `SalesByMenuItem` report is gone. Migration `003` drops its
+tables and views. The daily `DetailedSales` export carries one row per transaction
+line: item, quantity, pre-tax and total amounts, discounts, void flag, server,
+order, and timestamps. That line grain is the source of every view.
+
+A business date comes **only** from the filename. Post-midnight paid times belong
+to the previous business date; the parser bounds lines to the business date and
+the following calendar day and warns about anything further out.
+
 ## Project layout
 
 ```
-sql/                      001_schema.sql, 002_views.sql
+sql/                      001/002 (historical weekly), 003_daily_sales.sql
 src/barkeep/
   parser/                 filename.py money.py normalise.py models.py parse.py
   loader/                 db.py load.py migrate.py secrets.py venues.py
   ingest/                 imap.py attachments.py __main__.py
 scripts/                  backfill.py backup.sh preflight.sh
-deploy/                   runbook, systemd units, LAN compose override
+deploy/                   runbook, systemd units, Metabase LAN compose override
+docs/                     analytics-contract.md
 tests/                    parser/, loader/, ingest/ + fixtures
-compose.yaml              db + Metabase; migrate/ingest/backfill behind a profile
+compose.yaml              db + migrate/ingest/backfill (ingest profile)
+compose.metabase.yaml     optional Metabase stack
 ```
 
 ## Quick start
@@ -48,13 +62,13 @@ from pathlib import Path
 
 from barkeep.parser import parse_csv
 
-data = Path("Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv").read_bytes()
-result = parse_csv(data, "Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv")
+name = "Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv"
+result = parse_csv(Path(name).read_bytes(), name)
 
 result.venue          # "Example_Venue"
-result.period_start   # date(2026, 11, 8) — taken from the filename, not the rows
-result.days_covered   # 7
-sum(row.units for row in result.rows)   # == result.summary.units
+result.business_date  # date(2026, 11, 17) — from the filename, not the rows
+result.rows[0].item_id
+sum(row.quantity for row in result.rows)      # == result.summary.quantity
 ```
 
 Money and quantities are `decimal.Decimal` throughout. Never `float`.
@@ -76,12 +90,12 @@ pytest -m db           # needs a running Postgres and DATABASE_URL
 
 ## Loading and ingesting
 
-With a database up — see [Quick start with Docker](#with-docker) below — apply
-migrations, then load files:
+With a database up — see [With Docker](#with-docker) below — apply migrations,
+then load files:
 
 ```bash
 python -m barkeep.loader.migrate
-python scripts/backfill.py data/raw        # every weekly CSV in a directory
+python scripts/backfill.py data/raw        # every daily CSV in a directory
 ```
 
 Poll the report mailbox once and exit:
@@ -95,15 +109,14 @@ scheduler. Something external runs it daily.
 
 ### What the loader guarantees
 
-- Report identity is `(venue, period_start, period_end)`, **not** the filename.
-- Identical bytes for a known period are a `skipped` no-op.
-- Different bytes for a known period replace that period atomically, in one
-  transaction. A failure never leaves half a week behind.
+- Report identity is `(venue, business_date)`, **not** the filename.
+- Identical bytes for a known day are a `skipped` no-op.
+- Different bytes for a known day replace that day atomically, in one
+  transaction. A failure never leaves half a day behind.
 - A report with no `REPORT SUMMARY` row is refused: a file truncated cleanly
   between rows still parses, and the summary is the only thing that reveals the
   missing tail.
-- Loading is weekly-only by default (`require_week=True`); the parser itself
-  accepts any report length.
+- Weekly-format files still sitting in `data/raw` are ignored.
 - Every attempt is appended to `core.ingest_log` as `loaded`, `replaced`,
   `skipped`, or `failed`.
 
@@ -111,7 +124,9 @@ scheduler. Something external runs it daily.
 
 ```bash
 cp .env.example .env
-docker compose -f compose.yaml -f compose.dev.yaml up -d db metabase
+docker compose -f compose.yaml -f compose.dev.yaml up -d db
+# optional BI tool:
+docker compose -f compose.yaml -f compose.metabase.yaml -f compose.dev.yaml up -d metabase
 docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm migrate
 docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm backfill
 ```
@@ -121,23 +136,36 @@ docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm bac
 
 ## Database
 
-`core.*` holds the facts (`report`, `sales_row`, `report_summary`, `ingest_log`)
-and enforces the invariants — one row per item/category/menu-group within a
-report, and `gross_sales - item_discounts - bill_discounts = net_sales` as a
-check constraint, not a convention.
+`core.*` is private. It holds the facts (`report`, `sale_line`,
+`report_summary`, `ingest_log`) and enforces the invariants — one line per
+`order_item_id` within a report, and one report per `(venue, business_date)`.
 
-`analytics.*` is the BI contract:
+`analytics.*` is the public BI contract. Grant the `analytics_reader` role to a
+BI login; it can read views and has no access to `core.*`.
 
 | View | Grain |
 |---|---|
-| `v_sales_current` | item rows, with venue and period attached |
-| `v_weekly_totals` | one row per venue per week |
-| `v_weekly_item` | item totals per week |
-| `v_weekly_category` | category totals per week |
-| `v_item_catalog` | every distinct item per venue and category, for search and filters |
+| `v_sale_line` | every exported line, including fee and voided lines |
+| `v_daily_total` | one row per venue per business date |
+| `v_daily_item` | item totals per day, keyed by stable `item_id` |
+| `v_daily_category` | category totals per day |
+| `v_daily_server` | sales and order counts per server per day |
+| `v_hourly_sales` | sales by business date and service hour (24–47 after midnight) |
+| `v_order` | order totals, keyed by `order_id` |
+| `v_weekly_totals` | Sunday-start weekly totals + completeness flag |
+| `v_weekly_item` | item totals per Sunday-start week |
+| `v_monthly_totals` | calendar-month totals + completeness flag |
+| `v_monthly_item` | item totals per calendar month |
+| `v_item_catalog` | latest display name per stable `item_id` |
+| `v_item_name_history` | every `item_id`/name pair with first/last seen dates |
 
-BI tools read `analytics.*` only, never `core.*`. Dashboard logic that is worth
-reusing belongs in a view, not in a saved question.
+Fee lines (`sales_category = 'Fees'`) and voided lines are kept in
+`v_sale_line` but excluded from every aggregate. Modifier lines are additive
+priced add-ons, not duplicates. See [`docs/analytics-contract.md`](docs/analytics-contract.md).
+
+Data assumptions are documented, not modeled: amounts are **USD** and timestamps
+are naive **venue-local** wall-clock times. There is no currency or timezone
+column.
 
 Schema changes are numbered SQL files in `sql/`, applied in filename order and
 recorded in `public.schema_migrations`. No Alembic. An applied migration is
@@ -159,24 +187,27 @@ Copy `.env.example` to `.env`. The values that matter:
 
 ## What it deliberately does not do
 
-- **Rename detection or fuzzy item matching.** Menu items get renamed, and names
-  differ by size suffix (`Alpha Lager` vs `Alpha Lager - Pint`). Merging them
-  silently destroys data; a human-curated alias table is the plan, and it is not
-  in this package.
+- **Rename detection or fuzzy item matching.** The POS exports a stable
+  `Menu Item ID`, so grouping is by `item_id`; the display name may change
+  without breaking history. `v_item_name_history` surfaces renames for humans.
+- **Fee-specific views.** Fees are stored and visible in `v_sale_line` only;
+  they are not a sales category with its own rollup.
 - **BI dashboards or tool-specific query logic.** Views are the shared layer.
 - **A long-running ingest daemon.** Use a host timer.
 
 ## Deployment
 
-Production is an always-on Linux host running Docker Compose, with Metabase
-behind a reverse proxy and two systemd timers (ingest, backup):
+Production is an always-on Linux host running Docker Compose, with an optional
+Metabase stack behind a reverse proxy and two systemd timers (ingest, backup):
 [`deploy/README.md`](deploy/README.md) is the runbook — host provisioning, the
 secret file's exact ownership and length, TLS, backups, and upgrades.
 
 ## Where the rules live
 
-- [`AGENTS.md`](AGENTS.md) — the specification: the filename contract, the three
-  accepted header layouts, the summary-row trap, gross-unit semantics, item
-  identity, testing requirements. Read it before changing parser behaviour.
+- [`AGENTS.md`](AGENTS.md) — the specification: the filename contract, the
+  30-column header, the summary-row trap, fee/void semantics, item identity,
+  testing requirements. Read it before changing parser behaviour.
+- [`docs/analytics-contract.md`](docs/analytics-contract.md) — the BI view
+  contract, grain, and exclusions.
 - [`deploy/README.md`](deploy/README.md) — how it runs in production.
 - This file — the overview, for anyone arriving cold.
