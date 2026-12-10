@@ -370,7 +370,8 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
   11. Loader: idempotent skip, atomic replace, summaryless rejection, weekly
       files ignored, uppercase suffix accepted, venue aliases collapse identity,
       DB errors surface as `LoaderError`, `analytics_reader` reads views but not
-      `core`, aggregate views exclude fees and voids, hourly hours run 24–47,
+      `core`, `metabase_reader` is a login with that same boundary, aggregate
+      views exclude fees and voids, hourly hours run 24–47,
       weekly/monthly completeness flags derive from loaded days.
 
 - Run both suites after every change and report actual output. Do not claim
@@ -437,11 +438,18 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
   `core.report`, `core.sale_line`, `core.report_summary`, aligns
   `core.ingest_log` on `business_date`, creates the `analytics_reader` role, and
   defines the analytics views.
+- `sql/004_prune_weekly_ingest_log.sql` deletes the retired weekly report's
+  `core.ingest_log` rows: 003 carried them over with `business_date =
+  period_start`, so they read as one-day loads of dates that have no report.
+- `sql/005_bi_login.sql` creates `metabase_reader`, a `LOGIN` that is a member of
+  `analytics_reader`; the password is set out of band (`\password`), never in a
+  committed migration.
 - Constraints: `report_business_date_unique (venue, business_date)`;
   `sale_line_order_item_unique (report_id, order_item_id)`.
 - `analytics` is the public contract; `core` is private. `analytics_reader` gets
   `USAGE` on `analytics` and `SELECT` on all its tables, and no access to
-  `core`.
+  `core`. It is `NOLOGIN`; BI tools connect as `metabase_reader`, so the
+  boundary is enforced by Postgres rather than by the tool obeying it.
 - Views: `v_sale_line`, `v_daily_total`, `v_daily_item`, `v_daily_category`,
   `v_daily_server`, `v_hourly_sales`, `v_order`, `v_weekly_totals`,
   `v_weekly_item`, `v_monthly_totals`, `v_monthly_item`, `v_item_catalog`,

@@ -1,8 +1,11 @@
 # Analytics contract
 
 `analytics.*` is the public interface for every BI tool. `core.*` is private.
-BI logins get the `analytics_reader` role, which may read the views and has no
-access to the base tables.
+BI tools connect as `metabase_reader`, a login that is a member of the
+`analytics_reader` role: it reads the views and cannot read the base tables.
+`analytics_reader` itself is `NOLOGIN` and is never the account a tool uses —
+using it via `SET ROLE` as the owner would keep the owner's privileges and make
+the boundary a convention rather than a restriction.
 
 ## Assumptions (documented, not modeled)
 

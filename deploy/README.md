@@ -248,6 +248,31 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/health
 Expect `200`. Metabase's first start runs its own migrations and takes a minute;
 `./scripts/compose.sh logs -f metabase` shows `Metabase Initialization COMPLETE`.
 
+### The BI login
+
+Metabase reads the data through a `LOGIN` role that is limited to the
+`analytics` views (`metabase_reader`, created by migration `005`). Connecting as
+the database owner works and looks fine, which is exactly why this exists: the
+owner can read `core`, so the "analytics is the public contract" rule would only
+be a convention.
+
+The migration deliberately sets no password — a numbered SQL file is committed.
+Set it once, with `psql`'s `\password`, which prompts and sends only the hash:
+
+```bash
+./scripts/compose.sh exec db psql -U barkeep -d barkeep \
+  -c '\password metabase_reader'
+```
+
+Then in Metabase: **Admin → Databases → Add a database**, type **PostgreSQL**,
+host `db` (the Compose service name; `localhost` is the Metabase container),
+port `5432`, database `barkeep`, user `metabase_reader`, and that password.
+Leave "use an SSH tunnel" off.
+
+The connection's **Browse** list shows `analytics` only. If it shows `core`,
+Metabase is still connected as the owner — fix the existing database's
+credentials rather than adding a second one.
+
 ## 4. Load the history
 
 `data/raw/` is gitignored, so the clone has nothing to load. Copy it from the
