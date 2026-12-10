@@ -481,3 +481,35 @@ def test_analytics_reader_can_read_views_but_not_core(
         with conn.transaction():
             conn.execute("SET LOCAL ROLE analytics_reader")
             conn.execute("SELECT count(*) FROM core.report")
+
+
+def test_metabase_reader_is_a_login_limited_to_analytics(
+    conn: psycopg.Connection,
+) -> None:
+    """The BI account exists as a login, not just a membership the owner holds."""
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    can_login, inherits = conn.execute(
+        """
+        SELECT r.rolcanlogin,
+               pg_has_role('metabase_reader', 'analytics_reader', 'MEMBER')
+        FROM pg_roles r
+        WHERE r.rolname = 'metabase_reader'
+        """
+    ).fetchone()
+    assert can_login is True
+    assert inherits is True
+
+    # No password is set by the migration, so this is the privilege boundary a
+    # BI tool would have, exercised through SET ROLE.
+    with conn.transaction():
+        conn.execute("SET LOCAL ROLE metabase_reader")
+        count = conn.execute(
+            "SELECT count(*) FROM analytics.v_sale_line"
+        ).fetchone()[0]
+    assert count == 5
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE metabase_reader")
+            conn.execute("SELECT count(*) FROM core.report")
