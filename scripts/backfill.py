@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""One-off backfill: load every daily CSV in a directory into Postgres.
+"""One-off backfill: load every supported report CSV in a directory into Postgres.
 
 Usage:
     python scripts/backfill.py [directory]   # default: /data/raw
 
 Migrations are expected to have been applied first. In Docker, the ``backfill``
-Compose service runs the migration step before this script. Files matching the
-retired weekly filename format are ignored.
+Compose service runs the migration step before this script. Files whose names
+match no supported report contract (the retired weekly format, a
+``Payments(Summary)`` export, an arbitrary CSV) are ignored.
 """
 
 from __future__ import annotations

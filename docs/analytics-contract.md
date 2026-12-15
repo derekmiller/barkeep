@@ -7,14 +7,25 @@ BI tools connect as `metabase_reader`, a login that is a member of the
 using it via `SET ROLE` as the owner would keep the owner's privileges and make
 the boundary a convention rather than a restriction.
 
+There are two independent report families, each keyed by
+`(venue, business_date)`:
+
+- **daily detailed sales** (`*-DetailedSales-*.csv`) — transaction lines,
+  `core.sale_line`.
+- **payments detail** (`*-Payments(Detail)-*.csv`) — tender lines,
+  `core.payment_line`.
+
+A venue can have both a sales report and a payments report for the same day.
+Nothing joins them automatically; the two families are reported separately.
+
 ## Assumptions (documented, not modeled)
 
 - **Currency is USD.** Amounts are stored as `numeric(14,2)` with no currency
   column. All figures in one database belong to one bar.
-- **Timestamps are naive venue-local wall-clock times.** `paid_at` and
-  `sent_at` are `timestamp without time zone`. A line paid after midnight on the
-  calendar day following the report's business date still belongs to that
-  business date.
+- **Timestamps are naive venue-local wall-clock times.** `paid_at`, `sent_at`,
+  and a payment line's `bill_date` are `timestamp without time zone`. A line
+  timestamped after midnight on the calendar day following the report's
+  business date still belongs to that business date.
 
 ## Row grain and exclusions
 
@@ -23,7 +34,7 @@ The fact table is `core.sale_line`: one row per exported transaction line.
 (`sales_category = 'Fees'`) and voided lines (`is_voided`). Those two kinds are
 **retained there and nowhere else**.
 
-Every other view (`v_daily_*`, `v_hourly_sales`, `v_order`, `v_weekly_*`,
+Every other sales view (`v_daily_*`, `v_hourly_sales`, `v_order`, `v_weekly_*`,
 `v_monthly_*`, `v_item_catalog`, `v_item_name_history`) excludes both fee and
 voided lines. Aggregate money columns are `pre_tax_amount` and `total_amount`;
 `base_price` is list-price metadata, not revenue, and is never summed into a
@@ -32,11 +43,30 @@ sales figure.
 Modifier lines (`is_modifier = true`) are additive priced add-ons. They are not
 duplicates of a parent line and are not rolled up into one.
 
+## Payments row grain
+
+The payments fact table is `core.payment_line`: one row per tender line,
+including both halves of a split/partial payment. `analytics.v_payment_line`
+exposes every line. Card/cash classification is **derived from the transaction
+reference, not the display name**:
+
+- `tender_kind = 'cash'` when `payment_method` is `Cash` (case-insensitive);
+- `tender_kind = 'card'` when a transaction reference is present (anything other
+  than `""` or the export's `-` placeholder);
+- otherwise `tender_kind = 'other'`.
+
+This is what makes a row exported as `Unknown Payment Type` count as a card when
+it carries an authorisation reference. `is_card` is `tender_kind = 'card'`.
+
+`payment_count` counts tender lines; `distinct_bills` counts distinct bills, so a
+bill paid with two partial lines is one bill but two tender lines. Refunds are
+not netted into any total.
+
 ## Views
 
 | View | Grain | Notes |
 |---|---|---|
-| `v_sale_line` | one exported line | the only view with fees and voids |
+| `v_sale_line` | one exported line | the only sales view with fees and voids |
 | `v_daily_total` | venue + business date | includes days with a report but no sales |
 | `v_daily_item` | venue + date + item_id + sales_category | `item_name`/`item_key` are display values |
 | `v_daily_category` | venue + date + sales_category | |
@@ -49,6 +79,9 @@ duplicates of a parent line and are not rolled up into one.
 | `v_monthly_item` | venue + month + item_id + sales_category | `days_present` |
 | `v_item_catalog` | venue + item_id | latest display name |
 | `v_item_name_history` | venue + item_id + item_name | first/last seen, for rename audits |
+| `v_payment_line` | one tender line | `tender_kind` and `is_card` derived |
+| `v_daily_payment` | venue + business date | counts and money split into card/cash/other |
+| `v_daily_payment_method` | venue + date + payment_method | per-brand counts and money |
 
 ### Completeness flags
 
@@ -56,6 +89,9 @@ duplicates of a parent line and are not rolled up into one.
 computed from how many business dates have a loaded report, not from the wall
 clock. A week or month with a missing report is flagged incomplete rather than
 silently under-reported, and the result is deterministic for a given database.
+Completeness is based on daily sales reports only; a payments-only day does
+not make a sales week complete, and a missing payments report does not make it
+incomplete.
 
 ### Service hour
 

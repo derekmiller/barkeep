@@ -1,4 +1,4 @@
-"""Opt-in scan over a corpus of real daily detailed-sales exports.
+"""Opt-in scan over a corpus of real report exports (sales and payments).
 
 The corpus lives at ``data/raw/`` and is gitignored, so real sales data is never
 committed. Put daily exports there with their original filenames and run:
@@ -17,10 +17,23 @@ from pathlib import Path
 
 import pytest
 
-from barkeep.parser import ParseError, ParseResult, is_report_filename, parse_csv
+from barkeep.parser import (
+    HEADER,
+    PAYMENT_DETAIL_HEADER,
+    ParseError,
+    ReportKind,
+    is_report_filename,
+    parse_report,
+    parse_report_filename,
+)
 
 CORPUS_ENV = "BARKEEP_CORPUS"
 DEFAULT_CORPUS_DIR = Path(__file__).resolve().parents[2] / "data" / "raw"
+
+_EXPECTED_WIDTH = {
+    ReportKind.DAILY_SALES: len(HEADER),
+    ReportKind.PAYMENT_DETAIL: len(PAYMENT_DETAIL_HEADER),
+}
 
 _corpus_value = os.environ.get(CORPUS_ENV)
 CORPUS_DIR = (
@@ -47,7 +60,7 @@ _CORPUS_IDS = [path.name for path in CORPUS_FILES]
 @pytest.mark.parametrize("path", CORPUS_FILES, ids=_CORPUS_IDS)
 def test_corpus_file_parses(path: Path) -> None:
     try:
-        result = parse_csv(path.read_bytes(), path.name)
+        result = parse_report(path.read_bytes(), path.name)
     except ParseError as exc:
         pytest.fail(f"{path.name}: {type(exc).__name__}: {exc}", pytrace=False)
     else:
@@ -70,16 +83,19 @@ def test_corpus_observations() -> None:
             observations.append(f"{path.name}: file contains CRLF line endings")
 
         try:
-            result: ParseResult = parse_csv(raw, path.name)
+            _, _, kind = parse_report_filename(path.name)
+            result = parse_report(raw, path.name)
         except ParseError as exc:
             failures.append(f"{path.name}: {type(exc).__name__}: {exc}")
             continue
 
         text = raw.decode("utf-8")
         rows = list(csv.reader(io.StringIO(text, newline="")))
-        if rows and len(rows[0]) != 30:
+        expected = _EXPECTED_WIDTH[kind]
+        if rows and len(rows[0]) != expected:
             observations.append(
-                f"{path.name}: header has {len(rows[0])} columns, expected 30"
+                f"{path.name}: header has {len(rows[0])} columns, "
+                f"expected {expected}"
             )
         if result.summary is None:
             observations.append(f"{path.name}: no REPORT SUMMARY row")

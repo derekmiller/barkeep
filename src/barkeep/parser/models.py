@@ -96,3 +96,69 @@ class ParseResult:
     rows: list[SaleLine]
     summary: DailySummary | None
     warnings: list[str]
+
+
+@dataclass(frozen=True)
+class PaymentLine:
+    """One payment (tender) line from a payments detail export.
+
+    The export's ``Name`` column is a display label that may be odd or even
+    inaccurate (``Unknown Payment Type`` appears in observed data), so payment
+    method is stored verbatim and card/cash classification is derived later
+    from whether a transaction reference is present.
+
+    ``transaction_number`` and ``auth_number`` keep their exported values,
+    including the ``-`` placeholder used for cash. ``payment_amount`` is the
+    tendered amount; it is not asserted to equal
+    ``applied_to_bill + tip + surcharges`` because cash rounding and change are
+    separate columns and the relationship is not a contract.
+    """
+
+    line_number: int
+    payment_method: str
+    transaction_number: str
+    auth_number: str
+    applied_to_bill: Decimal
+    tip: Decimal
+    surcharges: Decimal
+    payment_amount: Decimal
+    cc_tip_out_to_house: Decimal
+    cash_rounding: Decimal
+    change_amount: Decimal
+    payment_type: str
+    subtotal_with_tax: Decimal
+    gratuity: Decimal
+    bill_date: datetime | None
+    bill_number: str
+    order_number: str
+    staff: str
+
+
+@dataclass(frozen=True)
+class PaymentSummary:
+    """The trailing ``REPORT SUMMARY (N entries)`` totals row.
+
+    Only the money columns the export actually totals are carried here. Kept
+    for cross-checking only; never included in :attr:`PaymentsParseResult.rows`.
+    """
+
+    label: str
+    entries: int
+    applied_to_bill: Decimal
+    tip: Decimal
+    surcharges: Decimal
+    payment_amount: Decimal
+    cc_tip_out_to_house: Decimal
+    cash_rounding: Decimal
+    change_amount: Decimal
+
+
+@dataclass(frozen=True)
+class PaymentsParseResult:
+    """The complete parsed payments detail report."""
+
+    venue: str
+    business_date: date
+    rows: list[PaymentLine]
+    summary: PaymentSummary | None
+    warnings: list[str]

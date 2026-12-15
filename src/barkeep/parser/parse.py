@@ -9,10 +9,11 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from .errors import FormatError, IntegrityError, RowParseError
-from .filename import parse_filename
-from .models import DailySummary, ParseResult, SaleLine
+from .filename import ReportKind, parse_filename, parse_report_filename
+from .models import DailySummary, ParseResult, PaymentsParseResult, SaleLine
 from .money import parse_decimal
 from .normalise import normalise_key
+from .payments import parse_payments_csv
 
 #: The exact 30-column header of the daily export.
 HEADER = (
@@ -336,3 +337,15 @@ def parse_csv(data: bytes, filename: str) -> ParseResult:
         summary=summary,
         warnings=warnings,
     )
+
+
+def parse_report(data: bytes, filename: str) -> ParseResult | PaymentsParseResult:
+    """Parse a report of any supported family, dispatching on the filename.
+
+    Pure, like the family parsers it calls. Raises :class:`FilenameParseError`
+    for a name that matches no supported contract.
+    """
+    _, _, kind = parse_report_filename(filename)
+    if kind is ReportKind.PAYMENT_DETAIL:
+        return parse_payments_csv(data, filename)
+    return parse_csv(data, filename)

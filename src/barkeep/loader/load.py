@@ -16,9 +16,11 @@ from barkeep import __version__ as PARSER_VERSION
 from barkeep.parser import (
     ParseError,
     ParseResult,
-    is_legacy_report_filename,
-    parse_csv,
-    parse_filename,
+    PaymentsParseResult,
+    ReportKind,
+    is_report_filename,
+    parse_report,
+    parse_report_filename,
 )
 
 from .errors import LoaderError, ReportRejected
@@ -36,6 +38,7 @@ class LoadResult:
     venue: str | None = None
     business_date: date | None = None
     message: str | None = None
+    report_type: str | None = None
 
 
 def _log(
@@ -68,8 +71,10 @@ def _log(
     )
 
 
-def _require_summary(result: ParseResult, filename: str, digest: str) -> None:
-    # The parser accepts a file without its REPORT SUMMARY row, but every real
+def _require_summary(
+    result: ParseResult | PaymentsParseResult, filename: str, digest: str
+) -> None:
+    # The parsers accept a file without its REPORT SUMMARY row, but every real
     # export ends with one. A file cut off cleanly between rows still parses, and
     # only the summary cross-check could notice the missing tail, so loading it
     # would publish a short day as a complete one.
@@ -91,9 +96,14 @@ def load_file(
 ) -> LoadResult:
     """Parse and load one daily report, replacing any existing report for its date.
 
-    The file is keyed by ``(venue, business_date)``, not by filename. Re-loading
-    identical bytes is a no-op; loading different bytes for the same business
-    date replaces that day's facts atomically.
+    The report family is taken from the filename: a daily detailed-sales export
+    loads into ``core.report``/``core.sale_line``, a payments detail export into
+    ``core.payment_report``/``core.payment_line``. Each family is keyed by
+    ``(venue, business_date)``, so a sales report and a payments report for one
+    day coexist.
+
+    Re-loading identical bytes is a no-op; loading different bytes for the same
+    business date replaces that day's facts atomically.
 
     A report without its ``REPORT SUMMARY`` row is rejected with
     :class:`ReportRejected`: the summary is the only cross-check that can detect
@@ -103,7 +113,7 @@ def load_file(
     name (see :mod:`barkeep.loader.venues`). It defaults to
     ``BARKEEP_VENUE_ALIASES``; pass an explicit mapping to bypass the environment.
     """
-    parsed = parse_csv(data, filename)
+    parsed = parse_report(data, filename)
     aliases = (
         venue_aliases_from_env() if venue_aliases is None else venue_aliases
     )
@@ -115,7 +125,14 @@ def load_file(
     _require_summary(parsed, filename, digest)
 
     try:
-        status, message = _apply_report(conn, parsed, digest, filename)
+        if isinstance(parsed, PaymentsParseResult):
+            status, message = _apply_payments_report(
+                conn, parsed, digest, filename
+            )
+            report_type = ReportKind.PAYMENT_DETAIL.value
+        else:
+            status, message = _apply_report(conn, parsed, digest, filename)
+            report_type = ReportKind.DAILY_SALES.value
     except psycopg.Error as exc:
         raise LoaderError(f"{filename}: database error: {exc}") from exc
 
@@ -125,6 +142,7 @@ def load_file(
         venue=parsed.venue,
         business_date=parsed.business_date,
         message=message,
+        report_type=report_type,
     )
 
 
@@ -333,6 +351,180 @@ def _apply_report(
     return status, None
 
 
+_PAYMENT_LINE_COLUMNS = (
+    "report_id",
+    "line_number",
+    "payment_method",
+    "transaction_number",
+    "auth_number",
+    "applied_to_bill",
+    "tip",
+    "surcharges",
+    "payment_amount",
+    "cc_tip_out_to_house",
+    "cash_rounding",
+    "change_amount",
+    "payment_type",
+    "subtotal_with_tax",
+    "gratuity",
+    "bill_date",
+    "bill_number",
+    "order_number",
+    "staff",
+)
+
+
+def _payment_line_values(report_id: int, row: Any) -> tuple[Any, ...]:
+    return (
+        report_id,
+        row.line_number,
+        row.payment_method,
+        row.transaction_number,
+        row.auth_number,
+        row.applied_to_bill,
+        row.tip,
+        row.surcharges,
+        row.payment_amount,
+        row.cc_tip_out_to_house,
+        row.cash_rounding,
+        row.change_amount,
+        row.payment_type,
+        row.subtotal_with_tax,
+        row.gratuity,
+        row.bill_date,
+        row.bill_number,
+        row.order_number,
+        row.staff,
+    )
+
+
+def _apply_payments_report(
+    conn: psycopg.Connection,
+    parsed: PaymentsParseResult,
+    digest: str,
+    filename: str,
+) -> tuple[str, str | None]:
+    """Insert, replace, or skip one payments report; return ``(status, message)``."""
+    with conn.transaction():
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"{parsed.venue}|{parsed.business_date}|payments",),
+        )
+
+        existing = conn.execute(
+            """
+            SELECT id, content_sha256
+            FROM core.payment_report
+            WHERE venue = %s AND business_date = %s
+            FOR UPDATE
+            """,
+            (parsed.venue, parsed.business_date),
+        ).fetchone()
+
+        if existing is not None and existing[1] == digest:
+            _log(
+                conn,
+                filename=filename,
+                status="skipped",
+                venue=parsed.venue,
+                business_date=parsed.business_date,
+                content_sha256=digest,
+                message="identical report already loaded",
+            )
+            return "skipped", "identical report already loaded"
+
+        if existing is not None:
+            report_id = existing[0]
+            conn.execute(
+                "DELETE FROM core.payment_line WHERE report_id = %s",
+                (report_id,),
+            )
+            conn.execute(
+                "DELETE FROM core.payment_report_summary WHERE report_id = %s",
+                (report_id,),
+            )
+            conn.execute(
+                """
+                UPDATE core.payment_report
+                SET filename = %s,
+                    content_sha256 = %s,
+                    parser_version = %s,
+                    ingested_at = now()
+                WHERE id = %s
+                """,
+                (filename, digest, PARSER_VERSION, report_id),
+            )
+            status = "replaced"
+        else:
+            inserted = conn.execute(
+                """
+                INSERT INTO core.payment_report (
+                    venue, business_date, filename,
+                    content_sha256, parser_version
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    parsed.venue,
+                    parsed.business_date,
+                    filename,
+                    digest,
+                    PARSER_VERSION,
+                ),
+            ).fetchone()
+            report_id = inserted[0]
+            status = "loaded"
+
+        if parsed.summary is not None:
+            summary = parsed.summary
+            conn.execute(
+                """
+                INSERT INTO core.payment_report_summary (
+                    report_id, label, entries, applied_to_bill, tip, surcharges,
+                    payment_amount, cc_tip_out_to_house, cash_rounding,
+                    change_amount
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    report_id,
+                    summary.label,
+                    summary.entries,
+                    summary.applied_to_bill,
+                    summary.tip,
+                    summary.surcharges,
+                    summary.payment_amount,
+                    summary.cc_tip_out_to_house,
+                    summary.cash_rounding,
+                    summary.change_amount,
+                ),
+            )
+
+        placeholders = ", ".join(["%s"] * len(_PAYMENT_LINE_COLUMNS))
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                f"""
+                INSERT INTO core.payment_line (
+                    {", ".join(_PAYMENT_LINE_COLUMNS)}
+                )
+                VALUES ({placeholders})
+                """,
+                [_payment_line_values(report_id, row) for row in parsed.rows],
+            )
+
+        _log(
+            conn,
+            filename=filename,
+            status=status,
+            venue=parsed.venue,
+            business_date=parsed.business_date,
+            content_sha256=digest,
+        )
+
+    return status, None
+
+
 def _failure_details(
     data: bytes,
     filename: str,
@@ -353,7 +545,7 @@ def _failure_details(
 
     if venue is None:
         try:
-            venue, business_date = parse_filename(filename)
+            venue, business_date, _ = parse_report_filename(filename)
         except ParseError:
             return details
 
@@ -405,19 +597,20 @@ def record_file_failure(
 
 
 def _matching_files(directory: Path, pattern: str) -> list[Path]:
-    """Return matching files, ignoring the retired weekly report format.
+    """Return matching files whose names are a supported report contract.
 
-    Email ingestion accepts ``*.CSV`` (the filename matcher is case-insensitive),
-    so a directory scan that only matched ``*.csv`` would silently skip the same
-    file dropped in ``data/raw/``. The legacy weekly files that may still be in
-    that directory are skipped rather than logged as failures.
+    Only filenames that match a known report family are attempted; anything
+    else (``notes.csv``, the retired weekly ``SalesByMenuItem`` format, an
+    unneeded ``Payments(Summary)`` export) is ignored rather than logged as a
+    failure. Email ingestion accepts ``*.CSV``, so the match is lowercased to
+    stay consistent with the case-insensitive filename contract.
     """
     return sorted(
         path
         for path in directory.iterdir()
         if path.is_file()
         and fnmatch.fnmatch(path.name.lower(), pattern.lower())
-        and not is_legacy_report_filename(path.name)
+        and is_report_filename(path.name)
     )
 
 
@@ -428,11 +621,11 @@ def load_directory(
     pattern: str = "*.csv",
     venue_aliases: Mapping[str, str] | None = None,
 ) -> list[LoadResult]:
-    """Load every matching daily CSV in ``directory``, continuing after failures.
+    """Load every supported report CSV in ``directory``, continuing after failures.
 
-    Files matching the retired weekly filename format are ignored. Every other
-    matching file is attempted; a failure is recorded in ``core.ingest_log`` and
-    the batch continues.
+    Files whose names match no supported report contract are ignored. Every
+    other matching file is attempted; a failure is recorded in
+    ``core.ingest_log`` and the batch continues.
     """
     aliases = (
         venue_aliases_from_env() if venue_aliases is None else venue_aliases

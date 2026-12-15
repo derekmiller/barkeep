@@ -31,9 +31,15 @@ def test_is_report_attachment_matches_daily_csv_contract() -> None:
         "Bay_Horse_Tavern-DetailedSales-2026-12-07-2026-12-07.csv"
     )
     assert is_report_attachment("venue-DETAILEDSALES-2026-12-07-2026-12-07.CSV")
+    assert is_report_attachment(
+        "Bay_Horse_Tavern-Payments(Detail)-2026-12-14-2026-12-14.csv"
+    )
     assert not is_report_attachment("notes.csv")
     assert not is_report_attachment(
         "Bay_Horse_Tavern-SalesByMenuItem-2026-11-08-2026-11-14.csv"
+    )
+    assert not is_report_attachment(
+        "Bay_Horse_Tavern-Payments(Summary)-2026-12-14-2026-12-14.csv"
     )
     assert not is_report_attachment("DetailedSales-2026-12-07.txt")
 
