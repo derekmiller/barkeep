@@ -1,14 +1,14 @@
 # barkeep
 
-Turns TouchBistro `DetailedSales` daily CSV exports into queryable Postgres, so a
-bar's sales history can be charted in any BI tool without anyone touching a
-spreadsheet. Metabase is the recommended tool, but it is optional and lives in a
-separate Compose file.
+Turns TouchBistro `DetailedSales` and `Payments(Detail)` daily CSV exports into
+queryable Postgres, so a bar's sales and tender history can be charted in any BI
+tool without anyone touching a spreadsheet. Metabase is the recommended tool, but
+it is optional and lives in a separate Compose file.
 
 ```
-TouchBistro scheduled report (email, CSV attachment)
+TouchBistro scheduled reports (email, CSV attachments)
     -> barkeep.ingest      IMAP poller
-    -> barkeep.parser      pure CSV -> typed sale lines
+    -> barkeep.parser      pure CSV -> typed sale lines / payment lines
     -> barkeep.loader      idempotent Postgres replace
     -> analytics.* views   BI contract
     -> Metabase / any other BI tool
@@ -26,23 +26,32 @@ Three packages, one direction of dependency:
 The TouchBistro format is confined to the parser's behaviour. It does not appear
 in package names, module names, or the public API.
 
-## Daily detail is the only pipeline
+## Report families
 
 The retired weekly `SalesByMenuItem` report is gone. Migration `003` drops its
-tables and views. The daily `DetailedSales` export carries one row per transaction
-line: item, quantity, pre-tax and total amounts, discounts, void flag, server,
-order, and timestamps. That line grain is the source of every view.
+tables and views. Two daily report families are supported, each keyed by
+`(venue, business_date)`:
 
-A business date comes **only** from the filename. Post-midnight paid times belong
-to the previous business date; the parser bounds lines to the business date and
-the following calendar day and warns about anything further out.
+- **`DetailedSales`** — one row per transaction line: item, quantity, pre-tax and
+  total amounts, discounts, void flag, server, order, and timestamps. That line
+  grain is the source of every sales view.
+- **`Payments(Detail)`** — one row per tender line: payment method, transaction
+  and auth references, amounts, tips, change, bill/order numbers, staff, and
+  time. Card/cash classification is derived from the transaction reference, not
+  the display name.
+
+A business date comes **only** from the filename. Post-midnight times belong to
+the previous business date; the parsers bound transactions to the business date
+and the following calendar day and warn about anything further out.
 
 ## Project layout
 
 ```
-sql/                      001/002 (historical weekly), 003_daily_sales.sql
+sql/                      001/002 (historical weekly), 003 daily sales,
+                          004/005 BI plumbing, 006 payment detail
 src/barkeep/
-  parser/                 filename.py money.py normalise.py models.py parse.py
+  parser/                 filename.py money.py normalise.py models.py
+                          parse.py payments.py
   loader/                 db.py load.py migrate.py secrets.py venues.py
   ingest/                 imap.py attachments.py __main__.py
 scripts/                  backfill.py backup.sh preflight.sh
@@ -73,6 +82,9 @@ sum(row.quantity for row in result.rows)      # == result.summary.quantity
 
 Money and quantities are `decimal.Decimal` throughout. Never `float`.
 
+Use `parse_report(data, filename)` to dispatch on the filename, or call
+`parse_csv` / `parse_payments_csv` directly for one report family.
+
 Install for development, including the database and test extras:
 
 ```bash
@@ -95,7 +107,7 @@ then load files:
 
 ```bash
 python -m barkeep.loader.migrate
-python scripts/backfill.py data/raw        # every daily CSV in a directory
+python scripts/backfill.py data/raw        # every supported report CSV in a directory
 ```
 
 Poll the report mailbox once and exit:
@@ -109,16 +121,18 @@ scheduler. Something external runs it daily.
 
 ### What the loader guarantees
 
-- Report identity is `(venue, business_date)`, **not** the filename.
+- Report identity is `(venue, business_date)` within each report family, **not**
+  the filename. A sales report and a payments report may share one day.
 - Identical bytes for a known day are a `skipped` no-op.
 - Different bytes for a known day replace that day atomically, in one
   transaction. A failure never leaves half a day behind.
 - A report with no `REPORT SUMMARY` row is refused: a file truncated cleanly
   between rows still parses, and the summary is the only thing that reveals the
   missing tail.
-- Weekly-format files still sitting in `data/raw` are ignored.
-- Every attempt is appended to `core.ingest_log` as `loaded`, `replaced`,
-  `skipped`, or `failed`.
+- Files whose names match no supported report contract (the retired weekly
+  format, a `Payments(Summary)` export, an arbitrary CSV) are ignored.
+- Every attempt on a recognised report is appended to `core.ingest_log` as
+  `loaded`, `replaced`, `skipped`, or `failed`.
 
 ### With Docker
 
@@ -137,8 +151,10 @@ docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm bac
 ## Database
 
 `core.*` is private. It holds the facts (`report`, `sale_line`,
-`report_summary`, `ingest_log`) and enforces the invariants — one line per
-`order_item_id` within a report, and one report per `(venue, business_date)`.
+`report_summary`, `payment_report`, `payment_line`,
+`payment_report_summary`, `ingest_log`) and enforces the invariants — one line
+per `order_item_id` within a sales report, one payment line per position, one
+report per `(venue, business_date)` within each family.
 
 `analytics.*` is the public BI contract. Grant the `analytics_reader` role to a
 BI login; it can read views and has no access to `core.*`.
@@ -158,10 +174,15 @@ BI login; it can read views and has no access to `core.*`.
 | `v_monthly_item` | item totals per calendar month |
 | `v_item_catalog` | latest display name per stable `item_id` |
 | `v_item_name_history` | every `item_id`/name pair with first/last seen dates |
+| `v_payment_line` | every tender line, with `tender_kind` and `is_card` derived |
+| `v_daily_payment` | per-day payment counts and money split into card/cash/other |
+| `v_daily_payment_method` | per-day, per-method counts and money |
 
 Fee lines (`sales_category = 'Fees'`) and voided lines are kept in
-`v_sale_line` but excluded from every aggregate. Modifier lines are additive
-priced add-ons, not duplicates. See [`docs/analytics-contract.md`](docs/analytics-contract.md).
+`v_sale_line` but excluded from every sales aggregate. Modifier lines are
+additive priced add-ons, not duplicates. A payment line is a card when it carries
+a transaction reference, so a mislabelled `Unknown Payment Type` row still counts
+as a card. See [`docs/analytics-contract.md`](docs/analytics-contract.md).
 
 Data assumptions are documented, not modeled: amounts are **USD** and timestamps
 are naive **venue-local** wall-clock times. There is no currency or timezone
@@ -204,9 +225,9 @@ secret file's exact ownership and length, TLS, backups, and upgrades.
 
 ## Where the rules live
 
-- [`AGENTS.md`](AGENTS.md) — the specification: the filename contract, the
-  30-column header, the summary-row trap, fee/void semantics, item identity,
-  testing requirements. Read it before changing parser behaviour.
+- [`AGENTS.md`](AGENTS.md) — the specification: the filename contracts, both CSV
+  headers, the summary-row trap, fee/void semantics, item identity, payment
+  classification, testing requirements. Read it before changing parser behaviour.
 - [`docs/analytics-contract.md`](docs/analytics-contract.md) — the BI view
   contract, grain, and exclusions.
 - [`deploy/README.md`](deploy/README.md) — how it runs in production.

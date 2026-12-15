@@ -2,12 +2,13 @@
 
 ## 1. What this project is
 
-A pipeline library that turns TouchBistro "DetailedSales" daily CSV exports into
-queryable Postgres data:
+A pipeline library that turns TouchBistro daily CSV exports into queryable
+Postgres data. Two report families are supported: the daily `DetailedSales`
+line export and the `Payments(Detail)` tender export.
 
     TouchBistro scheduled report (email, CSV attachment)
         -> barkeep.ingest      IMAP poller
-        -> barkeep.parser      pure CSV -> typed sale lines
+        -> barkeep.parser      pure CSV -> typed sale lines / payment lines
         -> barkeep.loader      idempotent Postgres replace
         -> analytics views
         -> Metabase / any other BI tool
@@ -23,8 +24,8 @@ derived from the daily line grain.
 
 The project is called **`barkeep`**. The TouchBistro format is confined to the
 parsing modules; it must not leak into package names, module names, or public API
-names. The literal report name `DetailedSales` appears only in the filename
-matcher.
+names. The literal report names `DetailedSales` and `Payments(Detail)` appear
+only in the filename matcher (and the corresponding header constants).
 
 ```
 barkeep/
@@ -39,17 +40,21 @@ barkeep/
 ├── sql/
 │   ├── 001_schema.sql       # historical weekly (do not edit)
 │   ├── 002_views.sql        # historical weekly (do not edit)
-│   └── 003_daily_sales.sql  # drops weekly, defines daily model + views
+│   ├── 003_daily_sales.sql  # drops weekly, defines daily model + views
+│   ├── 004_prune_weekly_ingest_log.sql
+│   ├── 005_bi_login.sql
+│   └── 006_payment_detail.sql  # payments detail model + views
 ├── src/barkeep/
 │   ├── __init__.py
 │   ├── parser/
 │   │   ├── __init__.py      # public API
 │   │   ├── errors.py        # exception hierarchy
-│   │   ├── models.py        # ParseResult, SaleLine, DailySummary
-│   │   ├── filename.py      # filename contract -> venue + business_date
+│   │   ├── models.py        # ParseResult, SaleLine, PaymentLine, ...
+│   │   ├── filename.py      # filename contracts -> venue + business_date
 │   │   ├── money.py         # Decimal parsing (comma-safe)
 │   │   ├── normalise.py     # item_key normalisation
-│   │   └── parse.py         # parse_csv()
+│   │   ├── parse.py         # parse_csv(), parse_report() dispatcher
+│   │   └── payments.py      # parse_payments_csv()
 │   ├── loader/
 │   │   ├── __init__.py
 │   │   ├── db.py
@@ -66,9 +71,11 @@ barkeep/
 └── tests/
     ├── fixtures/
     │   ├── Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv
-    │   └── Example_Venue-DetailedSales-2026-11-18-2026-11-18.csv
+    │   ├── Example_Venue-DetailedSales-2026-11-18-2026-11-18.csv
+    │   └── Example_Venue-Payments(Detail)-2026-11-19-2026-11-19.csv
     ├── parser/
     │   ├── test_parse.py
+    │   ├── test_payments.py
     │   └── test_corpus.py
     ├── loader/
     │   └── test_load.py
@@ -91,6 +98,13 @@ Rules that follow from this:
 
 - `parse_csv(data: bytes, filename: str) -> ParseResult` — pure. Same input,
   same output, no side effects, no I/O, no global state, no clock reads.
+- `parse_payments_csv(data: bytes, filename: str) -> PaymentsParseResult` —
+  pure, with the same rules for the payments detail export.
+  `parse_report(data, filename)` dispatches on the filename and is the loader's
+  single entry point.
+- `is_report_filename` / `parse_report_filename` cover **both** report families.
+  A filename that matches neither is not a report and is ignored by directory
+  scans.
 - `barkeep.parser` must not import `psycopg`, `barkeep.loader`,
   `barkeep.ingest`, any network library, or any scheduler.
 - Do **not** call `datetime.date.today()` or `datetime.now()` anywhere in the
@@ -104,29 +118,42 @@ Rules that follow from this:
   changed bytes for an existing day replace that day atomically, and a failed
   load never leaves a partial report behind.
 
-## 3. Filename contract
+## 3. Filename contracts
+
+Two report families are supported, each a daily report with one business date:
 
     {venue}-DetailedSales-{YYYY-MM-DD}-{YYYY-MM-DD}.csv
+    {venue}-Payments(Detail)-{YYYY-MM-DD}-{YYYY-MM-DD}.csv
 
-Example:
+Examples:
 
     Bay_Horse_Tavern-DetailedSales-2026-12-07-2026-12-07.csv
-    -> venue = "Bay_Horse_Tavern"
-    -> business_date = 2026-12-07
+    -> venue = "Bay_Horse_Tavern", business_date = 2026-12-07
+
+    Bay_Horse_Tavern-Payments(Detail)-2026-12-14-2026-12-14.csv
+    -> venue = "Bay_Horse_Tavern", business_date = 2026-12-14
 
 Rules:
-- The CSV contains **no date column**. The business date comes only from the
+- Neither CSV contains a date column. The business date comes only from the
   filename.
 - Both filename dates must be equal. A range is not a daily report; raise
   `FilenameParseError`.
-- If the filename does not match, raise `FilenameParseError`. Do not guess.
+- If the filename does not match either contract, raise `FilenameParseError`.
+  Do not guess.
 - The report name is matched case-insensitively and the `.csv` suffix too; the
   scheduled export names the location id (`54011-DetailedSales-…`) and a manual
   web export names the venue.
-- `is_report_filename` accepts the contract; `is_legacy_report_filename` detects
-  the retired `SalesByMenuItem` name so directory scans can skip it.
+- Only the `Payments(Detail)` variant is supported. A `Payments(Summary)` export
+  is a different grain and is **not** accepted; it matches no contract and is
+  ignored by directory scans.
+- `parse_report_filename` returns `(venue, business_date, kind)`;
+  `is_report_filename` accepts either family; `is_payments_filename` accepts the
+  payments family. `is_legacy_report_filename` detects the retired
+  `SalesByMenuItem` name.
 
-## 4. CSV format
+## 4. CSV formats
+
+### 4.1 Daily detailed-sales CSV format
 
 - UTF-8, comma-delimited, fields quoted as needed. One header: exactly 30
   columns, matched positionally by name in `HEADER` (`parse.py`):
@@ -150,6 +177,43 @@ Rules:
   fields stay verbatim.
 - Blank padding lines (e.g. a trailing `\n\n`) are ignored; a row with the wrong
   width raises `RowParseError`.
+
+### 4.2 Payments detail CSV format
+
+- UTF-8, comma-delimited, one header: exactly 17 columns, matched positionally
+  by name in `PAYMENT_DETAIL_HEADER` (`payments.py`):
+
+  ```
+  Name, Transaction Number, Auth Number, Applied to Bill, Tip,
+  Surcharges, Payment Amount, CC Tip Out to House, Cash Rounding,
+  Change, Type, Subtotal with Tax, Gratuity, Bill Date,
+  Bill Number, Order Number, Staff
+  ```
+
+- Grain is one **tender line**, including each half of a split/partial payment.
+  `Bill Number` and `Order Number` are therefore not unique within a file.
+- `Name` is stored verbatim. It is a display label and can be odd or wrong
+  (`Unknown Payment Type` appears in real exports); never classify a line as a
+  card from it.
+- `Transaction Number` and `Auth Number` are stored verbatim, including the
+  export's `-` placeholder used for cash.
+- All money columns are `Decimal` (comma- and `$`-safe). There is **no** per-row
+  arithmetic identity: `Payment Amount` is the tendered amount and `Change` /
+  `Cash Rounding` are separate columns.
+- `Type` is stored verbatim and is not a closed set (`Full Payment`,
+  `Partial Payment`, …).
+- `Bill Date` is a naive venue-local timestamp; empty is allowed. A bill date
+  outside the business date and the following calendar day emits a warning.
+- The trailing `REPORT SUMMARY (N entries)` row is cross-checked and excluded
+  from rows. `N` must equal `len(rows)`, and these seven columns must equal the
+  body sums exactly: `Applied to Bill`, `Tip`, `Surcharges`, `Payment Amount`,
+  `CC Tip Out to House`, `Cash Rounding`, `Change`. `Subtotal with Tax` and
+  `Gratuity` are **not** totalled by the export and are not summary-checked.
+- A repeated non-`-` transaction number emits a warning (a split tender may
+  legitimately reuse one) rather than rejecting the file.
+
+Card/cash classification is **not** a parser decision. The views derive it from
+the presence of a transaction reference (see §14.1).
 
 ## 5. Hard invariants
 
@@ -311,10 +375,59 @@ class ParseResult:
 date and the following calendar day. Post-midnight paid times are valid and do
 not warn.
 
+Payments detail models (`src/barkeep/parser/models.py`):
+
+```python
+@dataclass(frozen=True)
+class PaymentLine:
+    line_number: int
+    payment_method: str        # export "Name", verbatim
+    transaction_number: str    # verbatim, "-" for cash
+    auth_number: str           # verbatim, "-" for cash
+    applied_to_bill: Decimal
+    tip: Decimal
+    surcharges: Decimal
+    payment_amount: Decimal
+    cc_tip_out_to_house: Decimal
+    cash_rounding: Decimal
+    change_amount: Decimal
+    payment_type: str          # export "Type", verbatim
+    subtotal_with_tax: Decimal
+    gratuity: Decimal
+    bill_date: datetime | None
+    bill_number: str
+    order_number: str
+    staff: str
+
+@dataclass(frozen=True)
+class PaymentSummary:
+    label: str
+    entries: int
+    applied_to_bill: Decimal
+    tip: Decimal
+    surcharges: Decimal
+    payment_amount: Decimal
+    cc_tip_out_to_house: Decimal
+    cash_rounding: Decimal
+    change_amount: Decimal
+
+@dataclass(frozen=True)
+class PaymentsParseResult:
+    venue: str
+    business_date: date
+    rows: list[PaymentLine]
+    summary: PaymentSummary | None
+    warnings: list[str]
+```
+
+`is_card_transaction(transaction_number)` is the shared rule: true when the
+value is neither empty nor `-`. The parser does not store a card flag; the
+views derive it so the rule lives in one place.
+
 ## 10. Fixtures and golden values
 
-Two synthetic fixtures live in `tests/fixtures/`. Every name, date, and amount is
-fabricated.
+Three synthetic fixtures live in `tests/fixtures/`. Every name, date, and amount
+is fabricated.
 
 ### Fixture A — `Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv`
 
@@ -350,6 +463,27 @@ a fully discounted zero-net line, a discounted line whose `base_price` exceeds
 `pre_tax_amount`, a `menu_group` with an embedded newline, a thousands separator
 in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
 
+### Fixture C — `Example_Venue-Payments(Detail)-2026-11-19-2026-11-19.csv`
+
+| Field | Value |
+|---|---|
+| venue | `Example_Venue` |
+| business_date | `2026-11-19` |
+| body rows | `6` |
+| sum(applied_to_bill) | `67.50` |
+| sum(tip) | `5.00` |
+| sum(payment_amount) | `72.50` |
+| sum(change) | `2.00` |
+| summary entries | `6` |
+| card lines | `3` |
+| cash lines | `3` |
+| distinct bills | `5` |
+
+Rows exercise: a full card payment, a cash payment with change, a bill paid with
+two partial cash lines, an `Unknown Payment Type` line carrying a transaction
+number (so it classifies as a card), a second card brand, and a post-midnight
+`Bill Date` (`00:30`). No warnings.
+
 ## 11. Testing requirements
 
 - Use `pytest`. Use `Decimal`, never `float`, in assertions.
@@ -373,6 +507,14 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
       `core`, `metabase_reader` is a login with that same boundary, aggregate
       views exclude fees and voids, hourly hours run 24–47,
       weekly/monthly completeness flags derive from loaded days.
+  12. Payments: fixture parses with golden values; summary entry-count and every
+      totalled column mismatch raise `IntegrityError`; duplicate summary raises;
+      a weirdly named line with a transaction reference is classified as a card;
+      a repeated transaction number and an out-of-window bill date warn but do
+      not fail; a `Payments(Summary)` filename is not a report; a payments
+      report and a sales report coexist for one day; payments views split
+      card/cash/other and per-method totals; the analytics boundary covers the
+      payment views.
 
 - Run both suites after every change and report actual output. Do not claim
   passing tests without pasting the run. The `-m db` suite needs a Postgres
@@ -395,19 +537,24 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
 
 ### 13.1 Daily ingestion
 - The parser parses any valid report; the loader owns policy.
+- `load_file` dispatches on the report family: a daily detailed-sales export
+  loads into `core.report`/`core.sale_line`, a payments detail export into
+  `core.payment_report`/`core.payment_line`.
 - `load_file` always rejects a report with no `REPORT SUMMARY` row with
   `ReportRejected`, recorded as `failed` in `core.ingest_log` with its identity
   and hash; nothing is loaded.
 
 ### 13.2 Report identity and replacement
-- Report identity is `(venue, business_date)` — **not** the filename.
+- Report identity is `(venue, business_date)` within **each family** — **not**
+  the filename. A sales report and a payments report may share one day.
 - SHA-256 the raw bytes. Same identity + same hash = `skipped` no-op.
-- Same identity + different hash = `replaced`: delete its `sale_line` and
-  `report_summary` rows, update `report` metadata, insert the new rows, in one
+- Same identity + different hash = `replaced`: delete that report's line rows
+  and summary row, update the report metadata, insert the new rows, in one
   transaction.
 - A new identity is a `loaded` insert.
 - The whole load runs inside `with conn.transaction():`. A failure rolls back.
-- Concurrent loads of one date are serialised with an advisory xact lock.
+- Concurrent loads of one date are serialised with an advisory xact lock whose
+  key includes the family.
 - `BARKEEP_VENUE_ALIASES` (`"54011=Bay_Horse_Tavern[,from=to]"`) is applied after
   parsing and before identity: a manual web export names the venue, the
   scheduled attachment names the location id. Explicit configuration only; the
@@ -415,15 +562,20 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
   self-maps, and cycles raise `LoaderError`.
 
 ### 13.3 Row identity
-- A line's natural key is `order_item_id` within one report, enforced by
+- A sales line's natural key is `order_item_id` within one report, enforced by
   `core.sale_line` and by the parser, which raises `IntegrityError` on
   duplicates.
+- A payment line's stored key is `(report_id, line_number)`; `Bill Number` and
+  `Order Number` are **not** unique because a bill can be paid with two partial
+  lines.
 
 ### 13.4 Ingest log
 - `core.ingest_log` is append-only: `loaded`, `replaced`, `skipped`, `failed`,
   plus filename, hash, parser version, and optional message.
 - `load_directory` continues after a failure, recording each via
-  `record_failure`. It ignores the retired weekly filename format.
+  `record_failure`. It attempts only filenames matching a supported report
+  contract; anything else (the retired weekly format, a `Payments(Summary)`
+  export, an arbitrary CSV) is ignored rather than logged.
 
 ### 13.5 Migrations
 - Numbered SQL files in `sql/`, applied in filename order by
@@ -444,29 +596,45 @@ in a body-row quantity (`1,177.00`), and a post-midnight paid time (`01:15`).
 - `sql/005_bi_login.sql` creates `metabase_reader`, a `LOGIN` that is a member of
   `analytics_reader`; the password is set out of band (`\password`), never in a
   committed migration.
+- `sql/006_payment_detail.sql` adds the payments detail family:
+  `core.payment_report`, `core.payment_line`, `core.payment_report_summary`, and
+  the payment views. It is additive and does not change the sales tables.
 - Constraints: `report_business_date_unique (venue, business_date)`;
-  `sale_line_order_item_unique (report_id, order_item_id)`.
+  `sale_line_order_item_unique (report_id, order_item_id)`;
+  `payment_report_unique (venue, business_date)`;
+  `payment_line_number_unique (report_id, line_number)`.
 - `analytics` is the public contract; `core` is private. `analytics_reader` gets
   `USAGE` on `analytics` and `SELECT` on all its tables, and no access to
   `core`. It is `NOLOGIN`; BI tools connect as `metabase_reader`, so the
   boundary is enforced by Postgres rather than by the tool obeying it.
-- Views: `v_sale_line`, `v_daily_total`, `v_daily_item`, `v_daily_category`,
+- Sales views: `v_sale_line`, `v_daily_total`, `v_daily_item`, `v_daily_category`,
   `v_daily_server`, `v_hourly_sales`, `v_order`, `v_weekly_totals`,
   `v_weekly_item`, `v_monthly_totals`, `v_monthly_item`, `v_item_catalog`,
-  `v_item_name_history`. See `docs/analytics-contract.md`.
-- Only `v_sale_line` includes fee and voided lines. Every aggregate excludes
-  both.
+  `v_item_name_history`.
+- Payment views: `v_payment_line`, `v_daily_payment`,
+  `v_daily_payment_method`. See `docs/analytics-contract.md`.
+- Only `v_sale_line` includes fee and voided lines. Every sales aggregate
+  excludes both.
 - Weekly rollups use Sunday–Saturday weeks; completeness is based on loaded
-  reports, never `current_date`. Monthly rollups use calendar months and the
-  same rule.
+  **sales** reports, never `current_date`. Monthly rollups use calendar months
+  and the same rule. A payments-only day does not make a sales week complete.
 - Dashboard logic worth reusing belongs in a view, not in a BI tool.
+
+### 14.1 Payment classification
+- `tender_kind` is derived in `analytics.v_payment_line`, never stored:
+  `cash` when `lower(payment_method) = 'cash'`; `card` when
+  `transaction_number NOT IN ('', '-')`; otherwise `other`.
+- `is_card` is `tender_kind = 'card'`, so a mislabelled `Unknown Payment Type`
+  line with a transaction reference counts as a card.
+- `v_daily_payment` exposes both `payment_count` (tender lines) and
+  `distinct_bills`, so a split/partial payment is two lines but one bill.
 
 ## 15. Email ingestion
 
 - `src/barkeep/ingest/` polls the report mailbox over IMAP and loads CSV
   attachments through the loader.
-- `attachments.is_report_attachment` accepts filenames matching the daily
-  filename contract; other attachments are ignored.
+- `attachments.is_report_attachment` accepts filenames matching either report
+  contract; other attachments are ignored.
 - `imap.run_once` selects the configured mailbox/label and searches by
   sender/subject/`SINCE` — **never** by read state.
 - Connections use `ssl.create_default_context()`.

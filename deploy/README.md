@@ -302,9 +302,10 @@ Then, on the host:
 ./scripts/compose.sh --profile ingest run --rm backfill
 ```
 
-The compose service applies migrations, then loads every daily CSV, skipping the
-retired weekly files. Expect a run of `loaded:` lines and a final summary of
-loaded files.
+The compose service applies migrations, then loads every supported report CSV,
+skipping files whose names match no report contract (the retired weekly format
+and any other CSV). Expect a run of `loaded:` lines and a final summary of loaded
+files.
 
 Verify against the known history:
 

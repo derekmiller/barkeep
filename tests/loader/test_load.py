@@ -30,6 +30,7 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 CLEAN_FILENAME = "Example_Venue-DetailedSales-2026-11-17-2026-11-17.csv"
 EDGE_FILENAME = "Example_Venue-DetailedSales-2026-11-18-2026-11-18.csv"
 LEGACY_FILENAME = "Example_Venue-SalesByMenuItem-2026-11-08-2026-11-14.csv"
+PAYMENTS_FILENAME = "Example_Venue-Payments(Detail)-2026-11-19-2026-11-19.csv"
 
 
 @pytest.fixture()
@@ -62,6 +63,10 @@ def _clean_bytes() -> bytes:
 
 def _edge_bytes() -> bytes:
     return (FIXTURES / EDGE_FILENAME).read_bytes()
+
+
+def _payments_bytes() -> bytes:
+    return (FIXTURES / PAYMENTS_FILENAME).read_bytes()
 
 
 def test_load_is_idempotent_and_replaces_revisions(conn: psycopg.Connection) -> None:
@@ -432,23 +437,17 @@ def test_unparseable_load_still_logs_its_hash(
     assert venue == "Example_Venue"
 
 
-def test_failure_with_unparseable_filename_logs_hash_but_no_identity(
+def test_unrecognised_filenames_are_ignored(
     conn: psycopg.Connection, tmp_path: Path
 ) -> None:
     (tmp_path / "garbage.csv").write_bytes(b"not,a,report\n")
 
-    load_directory(conn, tmp_path)
+    results = load_directory(conn, tmp_path)
 
-    digest, venue, business_date = conn.execute(
-        """
-        SELECT content_sha256, venue, business_date
-        FROM core.ingest_log WHERE status = 'failed'
-        """
-    ).fetchone()
-
-    assert digest == hashlib.sha256(b"not,a,report\n").hexdigest()
-    assert venue is None
-    assert business_date is None
+    # A file whose name matches no supported report contract is not a report;
+    # it is skipped rather than logged as a failed ingest.
+    assert results == []
+    assert conn.execute("SELECT count(*) FROM core.ingest_log").fetchone()[0] == 0
 
 
 def test_load_directory_continues_after_failure(
@@ -513,3 +512,200 @@ def test_metabase_reader_is_a_login_limited_to_analytics(
         with conn.transaction():
             conn.execute("SET LOCAL ROLE metabase_reader")
             conn.execute("SELECT count(*) FROM core.report")
+
+
+# ---------------------------------------------------------------------------
+# Payments detail report family.
+# ---------------------------------------------------------------------------
+
+
+def test_payments_load_is_idempotent_and_replaces(
+    conn: psycopg.Connection,
+) -> None:
+    data = _payments_bytes()
+
+    first = load_file(conn, data, PAYMENTS_FILENAME)
+    assert first.status == "loaded"
+    assert first.report_type == "payment_detail"
+
+    second = load_file(conn, data, PAYMENTS_FILENAME)
+    assert second.status == "skipped"
+
+    replacement = data.replace(b"Visa", b"Visa ")
+    assert replacement != data
+    third = load_file(conn, replacement, PAYMENTS_FILENAME)
+    assert third.status == "replaced"
+
+    assert conn.execute("SELECT count(*) FROM core.payment_report").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM core.payment_line").fetchone()[0] == 6
+    assert (
+        conn.execute(
+            "SELECT count(*) FROM core.payment_report_summary"
+        ).fetchone()[0]
+        == 1
+    )
+    statuses = [
+        row[0]
+        for row in conn.execute(
+            "SELECT status FROM core.ingest_log ORDER BY id"
+        ).fetchall()
+    ]
+    assert statuses == ["loaded", "skipped", "replaced"]
+
+
+def test_payments_and_sales_reports_coexist_for_one_day(
+    conn: psycopg.Connection,
+) -> None:
+    # The sales CSV has no date column, so the filename supplies the date.
+    sales_same_day = "Example_Venue-DetailedSales-2026-11-19-2026-11-19.csv"
+    load_file(conn, _clean_bytes(), sales_same_day)
+    load_file(conn, _payments_bytes(), PAYMENTS_FILENAME)
+
+    assert conn.execute("SELECT count(*) FROM core.report").fetchone()[0] == 1
+    assert (
+        conn.execute("SELECT count(*) FROM core.payment_report").fetchone()[0] == 1
+    )
+    assert conn.execute("SELECT count(*) FROM core.sale_line").fetchone()[0] == 5
+    assert conn.execute("SELECT count(*) FROM core.payment_line").fetchone()[0] == 6
+
+
+def test_payments_without_summary_is_rejected(
+    conn: psycopg.Connection,
+) -> None:
+    lines = _payments_bytes().decode("utf-8").splitlines(keepends=True)
+    kept = [line for line in lines if not line.startswith('"REPORT SUMMARY')]
+    assert len(kept) == len(lines) - 1
+
+    with pytest.raises(ReportRejected, match="no REPORT SUMMARY"):
+        load_file(conn, "".join(kept).encode("utf-8"), PAYMENTS_FILENAME)
+
+    assert conn.execute("SELECT count(*) FROM core.payment_report").fetchone()[0] == 0
+
+
+def test_daily_payment_view_splits_card_and_cash(
+    conn: psycopg.Connection,
+) -> None:
+    load_file(conn, _payments_bytes(), PAYMENTS_FILENAME)
+
+    row = conn.execute(
+        """
+        SELECT payment_count, distinct_bills, card_count, cash_count, other_count,
+               payment_total, card_payment_total, cash_payment_total,
+               applied_to_bill, tips, change_given
+        FROM analytics.v_daily_payment
+        """
+    ).fetchone()
+
+    assert row[0] == 6  # tender lines
+    assert row[1] == 5  # bill 1003 is paid with two partial lines
+    assert row[2] == 3  # Visa, Mastercard, Unknown Payment Type
+    assert row[3] == 3  # three Cash lines
+    assert row[4] == 0
+    assert row[5] == Decimal("72.50")
+    assert row[6] == Decimal("52.50")
+    assert row[7] == Decimal("20.00")
+    assert row[8] == Decimal("67.50")
+    assert row[9] == Decimal("5.00")
+    assert row[10] == Decimal("2.00")
+
+
+def test_payment_line_flags_a_weird_name_as_a_card(
+    conn: psycopg.Connection,
+) -> None:
+    load_file(conn, _payments_bytes(), PAYMENTS_FILENAME)
+
+    tender_kind, is_card = conn.execute(
+        """
+        SELECT tender_kind, is_card
+        FROM analytics.v_payment_line
+        WHERE payment_method = 'Unknown Payment Type'
+        """
+    ).fetchone()
+    assert tender_kind == "card"
+    assert is_card is True
+
+    kind = conn.execute(
+        "SELECT tender_kind FROM analytics.v_payment_line WHERE payment_method = 'Cash'"
+    ).fetchone()[0]
+    assert kind == "cash"
+
+
+def test_daily_payment_method_view_reports_each_card(
+    conn: psycopg.Connection,
+) -> None:
+    load_file(conn, _payments_bytes(), PAYMENTS_FILENAME)
+
+    rows = {
+        method: (tender_kind, payment_count, payment_total)
+        for method, tender_kind, payment_count, payment_total in conn.execute(
+            """
+            SELECT payment_method, tender_kind, payment_count, payment_total
+            FROM analytics.v_daily_payment_method
+            """
+        ).fetchall()
+    }
+
+    assert rows["Visa"] == ("card", 1, Decimal("24.00"))
+    assert rows["Mastercard"] == ("card", 1, Decimal("12.50"))
+    assert rows["Unknown Payment Type"] == ("card", 1, Decimal("16.00"))
+    assert rows["Cash"] == ("cash", 3, Decimal("20.00"))
+
+
+def test_analytics_reader_can_read_payment_views_but_not_core(
+    conn: psycopg.Connection,
+) -> None:
+    load_file(conn, _payments_bytes(), PAYMENTS_FILENAME)
+
+    with conn.transaction():
+        conn.execute("SET LOCAL ROLE analytics_reader")
+        count = conn.execute(
+            "SELECT count(*) FROM analytics.v_payment_line"
+        ).fetchone()[0]
+    assert count == 6
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE analytics_reader")
+            conn.execute("SELECT count(*) FROM core.payment_line")
+
+
+def test_daily_payment_view_includes_a_report_with_no_lines(
+    conn: psycopg.Connection,
+) -> None:
+    header = _payments_bytes().decode("utf-8").splitlines()[0]
+    summary = ",".join(
+        ['"REPORT SUMMARY (0 entries)"', '""', '""']
+        + ['"0.00"'] * 7
+        + ['""'] * 7
+    )
+    load_file(
+        conn, f"{header}\n{summary}\n".encode("utf-8"), PAYMENTS_FILENAME
+    )
+
+    row = conn.execute(
+        """
+        SELECT payment_count, distinct_bills, card_count, payment_total,
+               applied_to_bill, change_given
+        FROM analytics.v_daily_payment
+        """
+    ).fetchone()
+
+    # The report is the spine, so a zero-line report is a zero row, not no row.
+    assert row == (0, 0, 0, Decimal("0"), Decimal("0"), Decimal("0"))
+
+
+def test_payments_venue_alias_collapses_identity(
+    conn: psycopg.Connection,
+) -> None:
+    aliased = PAYMENTS_FILENAME.replace("Example_Venue", "54011")
+    result = load_file(
+        conn, _payments_bytes(), aliased, venue_aliases={"54011": "Example_Venue"}
+    )
+
+    assert result.venue == "Example_Venue"
+    assert (
+        conn.execute(
+            "SELECT venue FROM core.payment_report"
+        ).fetchone()[0]
+        == "Example_Venue"
+    )

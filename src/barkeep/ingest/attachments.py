@@ -21,7 +21,7 @@ def _decode_filename(value: str) -> str:
 
 
 def is_report_attachment(filename: str) -> bool:
-    """Return whether ``filename`` looks like a daily detailed-sales export."""
+    """Return whether ``filename`` matches a supported report contract."""
     return is_report_filename(filename)
 
 
@@ -46,7 +46,7 @@ def sender_matches(raw_email: bytes, expected: str) -> bool:
 
 
 def extract_csv_attachments(raw_email: bytes) -> list[tuple[str, bytes]]:
-    """Return ``(filename, payload)`` for each daily report CSV attachment."""
+    """Return ``(filename, payload)`` for each supported report CSV attachment."""
     message = message_from_bytes(raw_email)
     attachments: list[tuple[str, bytes]] = []
 
