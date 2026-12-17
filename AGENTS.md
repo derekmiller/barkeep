@@ -717,3 +717,11 @@ Do not write, suggest, or scaffold any of:
 - currency or timezone columns; the assumptions are documented, not modeled
 
 If a task seems to need one of these, stop and ask.
+
+## 18. Git workflow
+
+Every code or docs change lands through a pull request, never directly on
+`main`. Create a feature branch, commit, push it, and open a PR with a
+descriptive body covering what changed, why, test results, and any deployment
+or migration steps. Pushing the branch and opening the PR are part of finishing
+the change, not optional follow-ups.
