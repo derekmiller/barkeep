@@ -610,7 +610,8 @@ number (so it classifies as a card), a second card brand, and a post-midnight
 - Sales views: `v_sale_line`, `v_daily_total`, `v_daily_item`,
   `v_daily_product_item`, `v_daily_category`, `v_daily_server`,
   `v_hourly_sales`, `v_order`, `v_weekly_totals`, `v_weekly_item`,
-  `v_weekly_product_item`, `v_item_week_grid`, `v_monthly_totals`,
+  `v_weekly_product_item`, `v_item_week_grid`, `v_product_item_week_grid`,
+  `v_monthly_totals`,
   `v_monthly_item`, `v_monthly_product_item`, `v_item_catalog`,
   `v_item_name_history`.
 - Payment views: `v_payment_line`, `v_daily_payment`,
