@@ -27,17 +27,6 @@ Nothing joins them automatically; the two families are reported separately.
   timestamped after midnight on the calendar day following the report's
   business date still belongs to that business date.
 
-## Known data changes
-
-- **Week of 2026-11-15: four modifier items first appear.** `Tall`,
-  `Cranberry Juice`, `Sour Mix`, and `Death Wish Coffee` have their first
-  non-void modifier lines on 2026-11-20/21 (Sunday-start week of 2026-11-15).
-  The loaded history starts in 2024 and none of these items has earlier product
-  or modifier lines, so these are new lines rather than a late flagging of
-  existing sales. The cause (menu change, POS configuration, or something else)
-  is not known from the data. Comparisons spanning this week should account for
-  the step in modifier units.
-
 ## Row grain and exclusions
 
 The fact table is `core.sale_line`: one row per exported transaction line.
