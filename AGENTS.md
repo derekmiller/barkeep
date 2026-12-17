@@ -607,14 +607,18 @@ number (so it classifies as a card), a second card brand, and a post-midnight
   `USAGE` on `analytics` and `SELECT` on all its tables, and no access to
   `core`. It is `NOLOGIN`; BI tools connect as `metabase_reader`, so the
   boundary is enforced by Postgres rather than by the tool obeying it.
-- Sales views: `v_sale_line`, `v_daily_total`, `v_daily_item`, `v_daily_category`,
-  `v_daily_server`, `v_hourly_sales`, `v_order`, `v_weekly_totals`,
-  `v_weekly_item`, `v_monthly_totals`, `v_monthly_item`, `v_item_catalog`,
+- Sales views: `v_sale_line`, `v_daily_total`, `v_daily_item`,
+  `v_daily_product_item`, `v_daily_category`, `v_daily_server`,
+  `v_hourly_sales`, `v_order`, `v_weekly_totals`, `v_weekly_item`,
+  `v_weekly_product_item`, `v_item_week_grid`, `v_monthly_totals`,
+  `v_monthly_item`, `v_monthly_product_item`, `v_item_catalog`,
   `v_item_name_history`.
 - Payment views: `v_payment_line`, `v_daily_payment`,
   `v_daily_payment_method`. See `docs/analytics-contract.md`.
 - Only `v_sale_line` includes fee and voided lines. Every sales aggregate
-  excludes both.
+  excludes both. Modifier lines stay in totals; item views split
+  `product_*`/`modifier_*`, and the `*_product_item` views exclude them for
+  per-item rankings.
 - Weekly rollups use Sunday–Saturday weeks; completeness is based on loaded
   **sales** reports, never `current_date`. Monthly rollups use calendar months
   and the same rule. A payments-only day does not make a sales week complete.
@@ -628,6 +632,9 @@ number (so it classifies as a card), a second card brand, and a post-midnight
   line with a transaction reference counts as a card.
 - `v_daily_payment` exposes both `payment_count` (tender lines) and
   `distinct_bills`, so a split/partial payment is two lines but one bill.
+  `v_daily_payment_method` carries `tender_kind` and `is_card`; `v_daily_payment`
+  is one row per day, so it has split money/count columns rather than one
+  `tender_kind`.
 
 ## 15. Email ingestion
 
@@ -710,3 +717,11 @@ Do not write, suggest, or scaffold any of:
 - currency or timezone columns; the assumptions are documented, not modeled
 
 If a task seems to need one of these, stop and ask.
+
+## 18. Git workflow
+
+Every code or docs change lands through a pull request, never directly on
+`main`. Create a feature branch, commit, push it, and open a PR with a
+descriptive body covering what changed, why, test results, and any deployment
+or migration steps. Pushing the branch and opening the PR are part of finishing
+the change, not optional follow-ups.

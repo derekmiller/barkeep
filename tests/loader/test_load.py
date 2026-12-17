@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import os
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -202,6 +203,156 @@ def test_item_catalog_and_history(conn: psycopg.Connection) -> None:
     ).fetchone()
     assert str(first) == "2026-11-17"
     assert str(last) == "2026-11-17"
+
+
+def test_item_views_split_modifiers_without_changing_totals(
+    conn: psycopg.Connection,
+) -> None:
+    """Product and modifier columns split the existing totals; totals are unchanged."""
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    # Splash Juice is the fixture's modifier line (item_id 333).
+    row = conn.execute(
+        """
+        SELECT quantity, product_quantity, modifier_quantity,
+               pre_tax_amount, product_pre_tax_amount, modifier_pre_tax_amount,
+               total_amount, product_total_amount, modifier_total_amount
+        FROM analytics.v_daily_item
+        WHERE item_id = '333'
+        """
+    ).fetchone()
+    assert row == (
+        Decimal("1.00"),
+        Decimal("0"),
+        Decimal("1.00"),
+        Decimal("0.75"),
+        Decimal("0"),
+        Decimal("0.75"),
+        Decimal("0.75"),
+        Decimal("0"),
+        Decimal("0.75"),
+    )
+
+    for view in ("v_daily_item", "v_weekly_item", "v_monthly_item"):
+        quantity, split_quantity, total, split_total = conn.execute(
+            f"""
+            SELECT SUM(quantity), SUM(product_quantity + modifier_quantity),
+                   SUM(total_amount), SUM(product_total_amount + modifier_total_amount)
+            FROM analytics.{view}
+            """
+        ).fetchone()
+        assert quantity == Decimal("8.00"), view
+        assert split_quantity == quantity, view
+        assert total == Decimal("42.75"), view
+        assert split_total == total, view
+
+    # Modifier revenue remains in category and order totals.
+    assert conn.execute(
+        "SELECT SUM(quantity) FROM analytics.v_daily_category"
+    ).fetchone()[0] == Decimal("8.00")
+    assert conn.execute(
+        "SELECT SUM(total_amount) FROM analytics.v_order"
+    ).fetchone()[0] == Decimal("42.75")
+
+
+def test_product_item_views_exclude_modifiers(conn: psycopg.Connection) -> None:
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    for view in (
+        "v_daily_product_item",
+        "v_weekly_product_item",
+        "v_monthly_product_item",
+    ):
+        count, quantity, total = conn.execute(
+            f"""
+            SELECT COUNT(*), SUM(quantity), SUM(total_amount)
+            FROM analytics.{view}
+            """
+        ).fetchone()
+        assert count == 4, view
+        assert quantity == Decimal("7.00"), view
+        assert total == Decimal("42.00"), view
+        assert (
+            conn.execute(
+                f"SELECT COUNT(*) FROM analytics.{view} WHERE item_id = '333'"
+            ).fetchone()[0]
+            == 0
+        ), view
+
+
+def test_item_week_grid_zero_fills_only_complete_weeks_in_item_window(
+    conn: psycopg.Connection,
+) -> None:
+    week1 = date(2026, 11, 15)
+    week2 = date(2026, 11, 22)
+    week3 = date(2026, 11, 29)
+
+    def load_week(start: date, data: bytes) -> None:
+        for offset in range(7):
+            day = start + timedelta(days=offset)
+            filename = f"Example_Venue-DetailedSales-{day}-{day}.csv"
+            load_file(conn, data, filename)
+
+    # Fixture items sell in weeks 1 and 3. Week 2 has a different item only.
+    load_week(week1, _clean_bytes())
+    load_week(week2, _single_row_csv("1.00"))
+    load_week(week3, _clean_bytes())
+    # An incomplete week must not appear in the grid.
+    extra = date(2026, 12, 6)
+    load_file(
+        conn,
+        _clean_bytes(),
+        f"Example_Venue-DetailedSales-{extra}-{extra}.csv",
+    )
+
+    assert conn.execute(
+        "SELECT COUNT(*) FROM analytics.v_item_week_grid"
+    ).fetchone()[0] == 16
+
+    weeks = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT week_start FROM analytics.v_item_week_grid"
+        ).fetchall()
+    }
+    assert weeks == {"2026-11-15", "2026-11-22", "2026-11-29"}
+
+    sold, zero = conn.execute(
+        """
+        SELECT quantity, days_present
+        FROM analytics.v_item_week_grid
+        WHERE item_id = '111' AND week_start = '2026-11-22'
+        """
+    ).fetchone()
+    assert sold == Decimal("0")
+    assert zero == 0
+
+    sold_qty, sold_days = conn.execute(
+        """
+        SELECT quantity, days_present
+        FROM analytics.v_item_week_grid
+        WHERE item_id = '111' AND week_start = '2026-11-15'
+        """
+    ).fetchone()
+    assert sold_qty == Decimal("14.00")
+    assert sold_days == 7
+
+    # The fixture modifier (item 333) is split, not dropped from the grid.
+    total, product, modifier = conn.execute(
+        """
+        SELECT quantity, product_quantity, modifier_quantity
+        FROM analytics.v_item_week_grid
+        WHERE item_id = '333' AND week_start = '2026-11-15'
+        """
+    ).fetchone()
+    assert total == Decimal("7.00")
+    assert product == Decimal("0")
+    assert modifier == Decimal("7.00")
+
+    # Overflow Item only sold in week 2, so it gets no invented weeks.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM analytics.v_item_week_grid WHERE item_id = 'i'"
+    ).fetchone()[0] == 1
 
 
 def _without_summary(data: bytes) -> bytes:
@@ -474,7 +625,15 @@ def test_analytics_reader_can_read_views_but_not_core(
         count = conn.execute(
             "SELECT count(*) FROM analytics.v_sale_line"
         ).fetchone()[0]
+        product_count = conn.execute(
+            "SELECT count(*) FROM analytics.v_daily_product_item"
+        ).fetchone()[0]
+        grid_count = conn.execute(
+            "SELECT count(*) FROM analytics.v_item_week_grid"
+        ).fetchone()[0]
     assert count == 5
+    assert product_count == 4
+    assert grid_count == 0
 
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         with conn.transaction():
@@ -636,19 +795,19 @@ def test_daily_payment_method_view_reports_each_card(
     load_file(conn, _payments_bytes(), PAYMENTS_FILENAME)
 
     rows = {
-        method: (tender_kind, payment_count, payment_total)
-        for method, tender_kind, payment_count, payment_total in conn.execute(
+        method: (tender_kind, is_card, payment_count, payment_total)
+        for method, tender_kind, is_card, payment_count, payment_total in conn.execute(
             """
-            SELECT payment_method, tender_kind, payment_count, payment_total
+            SELECT payment_method, tender_kind, is_card, payment_count, payment_total
             FROM analytics.v_daily_payment_method
             """
         ).fetchall()
     }
 
-    assert rows["Visa"] == ("card", 1, Decimal("24.00"))
-    assert rows["Mastercard"] == ("card", 1, Decimal("12.50"))
-    assert rows["Unknown Payment Type"] == ("card", 1, Decimal("16.00"))
-    assert rows["Cash"] == ("cash", 3, Decimal("20.00"))
+    assert rows["Visa"] == ("card", True, 1, Decimal("24.00"))
+    assert rows["Mastercard"] == ("card", True, 1, Decimal("12.50"))
+    assert rows["Unknown Payment Type"] == ("card", True, 1, Decimal("16.00"))
+    assert rows["Cash"] == ("cash", False, 3, Decimal("20.00"))
 
 
 def test_analytics_reader_can_read_payment_views_but_not_core(
