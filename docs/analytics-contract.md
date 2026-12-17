@@ -41,7 +41,13 @@ voided lines. Aggregate money columns are `pre_tax_amount` and `total_amount`;
 sales figure.
 
 Modifier lines (`is_modifier = true`) are additive priced add-ons. They are not
-duplicates of a parent line and are not rolled up into one.
+duplicates of a parent line and are not rolled up into one, and their revenue is
+included in every category, server, order, and total view. The item-grain views
+(`v_daily_item`, `v_weekly_item`, `v_monthly_item`) keep totals inclusive and
+split them into `product_*` and `modifier_*` columns. Per-item rankings should
+use the product-only views (`v_daily_product_item`, `v_weekly_product_item`,
+`v_monthly_product_item`), which exclude modifier lines by construction rather
+than by item name.
 
 ## Payments row grain
 
@@ -68,20 +74,24 @@ not netted into any total.
 |---|---|---|
 | `v_sale_line` | one exported line | the only sales view with fees and voids |
 | `v_daily_total` | venue + business date | includes days with a report but no sales |
-| `v_daily_item` | venue + date + item_id + sales_category | `item_name`/`item_key` are display values |
+| `v_daily_item` | venue + date + item_id + sales_category | `item_name`/`item_key` are display values; totals include modifiers with `product_*`/`modifier_*` split |
+| `v_daily_product_item` | same as `v_daily_item` | excludes modifier lines; use for item rankings |
 | `v_daily_category` | venue + date + sales_category | |
 | `v_daily_server` | venue + date + server | includes `orders` |
 | `v_hourly_sales` | venue + date + service_hour | hours 24–47 are after midnight |
 | `v_order` | venue + date + order_id | `bill_number` exposed, not assumed unique |
 | `v_weekly_totals` | venue + Sunday week_start | `is_complete_week` = 7 loaded days |
-| `v_weekly_item` | venue + week + item_id + sales_category | `days_present` |
+| `v_weekly_item` | venue + week + item_id + sales_category | `days_present`; totals include modifiers with `product_*`/`modifier_*` split |
+| `v_weekly_product_item` | same as `v_weekly_item` | excludes modifier lines; use for item rankings |
+| `v_item_week_grid` | venue + item_id + week_start | complete weeks inside the item's first-to-last sold week, zero-filled; category collapsed |
 | `v_monthly_totals` | venue + calendar month_start | `is_complete_month` = every day loaded |
-| `v_monthly_item` | venue + month + item_id + sales_category | `days_present` |
+| `v_monthly_item` | venue + month + item_id + sales_category | `days_present`; totals include modifiers with `product_*`/`modifier_*` split |
+| `v_monthly_product_item` | same as `v_monthly_item` | excludes modifier lines; use for item rankings |
 | `v_item_catalog` | venue + item_id | latest display name |
 | `v_item_name_history` | venue + item_id + item_name | first/last seen, for rename audits |
 | `v_payment_line` | one tender line | `tender_kind` and `is_card` derived |
 | `v_daily_payment` | venue + business date | counts and money split into card/cash/other |
-| `v_daily_payment_method` | venue + date + payment_method | per-brand counts and money |
+| `v_daily_payment_method` | venue + date + payment_method + tender_kind | per-brand counts and money; carries `tender_kind` and `is_card` |
 
 ### Completeness flags
 
