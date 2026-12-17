@@ -46,8 +46,10 @@ included in every category, server, order, and total view. The item-grain views
 (`v_daily_item`, `v_weekly_item`, `v_monthly_item`) keep totals inclusive and
 split them into `product_*` and `modifier_*` columns. Per-item rankings should
 use the product-only views (`v_daily_product_item`, `v_weekly_product_item`,
-`v_monthly_product_item`), which exclude modifier lines by construction rather
-than by item name.
+`v_monthly_product_item`) and the product-only week grid
+(`v_product_item_week_grid`), which exclude modifier lines by construction rather
+than by item name. On `v_item_week_grid`, `quantity` includes modifiers; use
+`product_quantity` or the product grid for product averages.
 
 ## Payments row grain
 
@@ -83,7 +85,8 @@ not netted into any total.
 | `v_weekly_totals` | venue + Sunday week_start | `is_complete_week` = 7 loaded days |
 | `v_weekly_item` | venue + week + item_id + sales_category | `days_present`; totals include modifiers with `product_*`/`modifier_*` split |
 | `v_weekly_product_item` | same as `v_weekly_item` | excludes modifier lines; use for item rankings |
-| `v_item_week_grid` | venue + item_id + week_start | complete weeks inside the item's first-to-last sold week, zero-filled; category collapsed |
+| `v_item_week_grid` | venue + item_id + week_start | every catalog item × every complete week, zero-filled; `in_sold_window` marks real sale history; totals include modifiers (`product_*` split); category collapsed |
+| `v_product_item_week_grid` | venue + item_id + week_start | product-only companion grid: product items × complete weeks, zero-filled, `in_sold_window`; excludes modifiers |
 | `v_monthly_totals` | venue + calendar month_start | `is_complete_month` = every day loaded |
 | `v_monthly_item` | venue + month + item_id + sales_category | `days_present`; totals include modifiers with `product_*`/`modifier_*` split |
 | `v_monthly_product_item` | same as `v_monthly_item` | excludes modifier lines; use for item rankings |
@@ -102,6 +105,20 @@ silently under-reported, and the result is deterministic for a given database.
 Completeness is based on daily sales reports only; a payments-only day does
 not make a sales week complete, and a missing payments report does not make it
 incomplete.
+
+### Complete-week grids
+
+`v_item_week_grid` and `v_product_item_week_grid` are rectangular: every item
+is crossed with every complete week for its venue, with missing sales coalesced
+to zero. That makes fixed-window averages (`AVG` over N complete weeks) correct
+even when an item's first or last sale falls inside the window. Weeks before
+first sale or after last sale are synthetic zeros; `in_sold_window` is true only
+from `first_sold_week` to `last_sold_week` inclusive, so filter on it when you
+want actual sale history rather than a fixed-window average. `v_item_week_grid`
+includes modifier lines in `quantity` and total amounts (`product_*` and
+`modifier_*` split them); `v_product_item_week_grid` excludes modifier lines
+from both its item universe and its measures. Category detail is collapsed in
+both grids; use `v_weekly_item` / `v_weekly_product_item` for category splits.
 
 ### Service hour
 

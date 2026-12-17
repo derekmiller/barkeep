@@ -610,7 +610,8 @@ number (so it classifies as a card), a second card brand, and a post-midnight
 - Sales views: `v_sale_line`, `v_daily_total`, `v_daily_item`,
   `v_daily_product_item`, `v_daily_category`, `v_daily_server`,
   `v_hourly_sales`, `v_order`, `v_weekly_totals`, `v_weekly_item`,
-  `v_weekly_product_item`, `v_item_week_grid`, `v_monthly_totals`,
+  `v_weekly_product_item`, `v_item_week_grid`, `v_product_item_week_grid`,
+  `v_monthly_totals`,
   `v_monthly_item`, `v_monthly_product_item`, `v_item_catalog`,
   `v_item_name_history`.
 - Payment views: `v_payment_line`, `v_daily_payment`,
@@ -724,4 +725,5 @@ Every code or docs change lands through a pull request, never directly on
 `main`. Create a feature branch, commit, push it, and open a PR with a
 descriptive body covering what changed, why, test results, and any deployment
 or migration steps. Pushing the branch and opening the PR are part of finishing
-the change, not optional follow-ups.
+the change, not optional follow-ups. If a PR has already been merged, never push
+follow-up work to its branch; branch from updated `main` and open a new PR.
