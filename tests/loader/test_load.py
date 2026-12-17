@@ -307,7 +307,7 @@ def test_item_week_grid_zero_fills_only_complete_weeks_in_item_window(
 
     assert conn.execute(
         "SELECT COUNT(*) FROM analytics.v_item_week_grid"
-    ).fetchone()[0] == 16
+    ).fetchone()[0] == 18  # 6 catalog items x 3 complete weeks
 
     weeks = {
         str(row[0])
@@ -317,15 +317,16 @@ def test_item_week_grid_zero_fills_only_complete_weeks_in_item_window(
     }
     assert weeks == {"2026-11-15", "2026-11-22", "2026-11-29"}
 
-    sold, zero = conn.execute(
+    zero_qty, zero_days, zero_window = conn.execute(
         """
-        SELECT quantity, days_present
+        SELECT quantity, days_present, in_sold_window
         FROM analytics.v_item_week_grid
         WHERE item_id = '111' AND week_start = '2026-11-22'
         """
     ).fetchone()
-    assert sold == Decimal("0")
-    assert zero == 0
+    assert zero_qty == Decimal("0")
+    assert zero_days == 0
+    assert zero_window is True
 
     sold_qty, sold_days = conn.execute(
         """
@@ -349,10 +350,48 @@ def test_item_week_grid_zero_fills_only_complete_weeks_in_item_window(
     assert product == Decimal("0")
     assert modifier == Decimal("7.00")
 
-    # Overflow Item only sold in week 2, so it gets no invented weeks.
+    # Overflow Item only sold in week 2; it gets synthetic zero weeks around it.
+    overflow_rows = conn.execute(
+        """
+        SELECT quantity, in_sold_window
+        FROM analytics.v_item_week_grid
+        WHERE item_id = 'i'
+        ORDER BY week_start
+        """
+    ).fetchall()
+    assert overflow_rows == [
+        (Decimal("0"), False),
+        (Decimal("7.00"), True),
+        (Decimal("0"), False),
+    ]
+
+    # Product-only grid: product items x complete weeks, excludes modifier item
+    # 333 entirely, and zero-fills leading/trailing gaps the same way.
     assert conn.execute(
-        "SELECT COUNT(*) FROM analytics.v_item_week_grid WHERE item_id = 'i'"
-    ).fetchone()[0] == 1
+        "SELECT COUNT(*) FROM analytics.v_product_item_week_grid"
+    ).fetchone()[0] == 15  # 5 product items x 3 complete weeks
+    assert conn.execute(
+        "SELECT COUNT(*) FROM analytics.v_product_item_week_grid WHERE item_id = '333'"
+    ).fetchone()[0] == 0
+    product_rows = conn.execute(
+        """
+        SELECT quantity, in_sold_window
+        FROM analytics.v_product_item_week_grid
+        WHERE item_id = 'i'
+        ORDER BY week_start
+        """
+    ).fetchall()
+    assert product_rows == [
+        (Decimal("0"), False),
+        (Decimal("7.00"), True),
+        (Decimal("0"), False),
+    ]
+    assert conn.execute(
+        """
+        SELECT quantity FROM analytics.v_product_item_week_grid
+        WHERE item_id = '111' AND week_start = '2026-11-15'
+        """
+    ).fetchone()[0] == Decimal("14.00")
 
 
 def _without_summary(data: bytes) -> bytes:
@@ -631,9 +670,13 @@ def test_analytics_reader_can_read_views_but_not_core(
         grid_count = conn.execute(
             "SELECT count(*) FROM analytics.v_item_week_grid"
         ).fetchone()[0]
+        product_grid_count = conn.execute(
+            "SELECT count(*) FROM analytics.v_product_item_week_grid"
+        ).fetchone()[0]
     assert count == 5
     assert product_count == 4
     assert grid_count == 0
+    assert product_grid_count == 0
 
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         with conn.transaction():
