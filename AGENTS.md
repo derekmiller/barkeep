@@ -581,7 +581,13 @@ number (so it classifies as a card), a second card brand, and a post-midnight
 - Numbered SQL files in `sql/`, applied in filename order by
   `barkeep.loader.migrate`. Applied filenames are recorded in
   `public.schema_migrations`; each file runs in its own transaction.
-- No Alembic. Add a new numbered file per change; never edit an applied one.
+- No Alembic. Add a new numbered file per change.
+- A migration is frozen the moment it is merged to `main`, whether or not this
+  database has run it. Never edit a migration file that is already on `main`;
+  put the change in the next numbered migration (use `CREATE OR REPLACE VIEW`,
+  `DROP`/`CREATE`, etc. as needed so both fresh and existing databases converge).
+- Before editing any numbered migration, verify it is not on `main`:
+  `git log origin/main -- sql/NNN_name.sql`. If it is there, add a new file.
 - `BARKEEP_SQL_DIR` overrides the SQL directory in a non-editable install.
 
 ## 14. Schema and analytics views
@@ -725,5 +731,24 @@ Every code or docs change lands through a pull request, never directly on
 `main`. Create a feature branch, commit, push it, and open a PR with a
 descriptive body covering what changed, why, test results, and any deployment
 or migration steps. Pushing the branch and opening the PR are part of finishing
-the change, not optional follow-ups. If a PR has already been merged, never push
-follow-up work to its branch; branch from updated `main` and open a new PR.
+the change, not optional follow-ups.
+
+**Before pushing or making a follow-up, check PR state.** Run:
+
+```bash
+git fetch origin
+gh pr view <number> --repo derekmiller/barkeep --json state,headRefName
+```
+
+- If the PR is `OPEN`, push follow-up commits to its branch; the PR updates in
+  place.
+- If the PR is `MERGED` or `CLOSED`, never push to its branch. A push does not
+  reopen a merged PR and those commits will not reach `main`. Instead create a
+  new branch from updated `main` (`git checkout -b <new-name> origin/main`),
+  cherry-pick or reapply the work, push, and open a new PR with its own
+  description.
+- Do not assume the PR is still open because the local branch exists or because
+  a push succeeded. Check its state first.
+- The same check applies before editing migrations or other files touched by a
+  prior PR: if that prior PR is merged, the work is a new change on a new branch
+  and new migration number where applicable.
