@@ -725,4 +725,5 @@ Every code or docs change lands through a pull request, never directly on
 `main`. Create a feature branch, commit, push it, and open a PR with a
 descriptive body covering what changed, why, test results, and any deployment
 or migration steps. Pushing the branch and opening the PR are part of finishing
-the change, not optional follow-ups.
+the change, not optional follow-ups. If a PR has already been merged, never push
+follow-up work to its branch; branch from updated `main` and open a new PR.
