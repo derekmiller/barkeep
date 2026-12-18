@@ -4,7 +4,7 @@ Two environments share one image:
 
 | | Workstation (macOS) | Production (Linux host `roadkill`) |
 |---|---|---|
-| Compose files | `compose.yaml` + `compose.dev.yaml` | `compose.yaml` + `compose.metabase.yaml` + `deploy/compose.metabase.lan.yaml`, via `./scripts/compose.sh` |
+| Compose files | `compose.yaml` + `compose.dev.yaml` | `compose.yaml` + `compose.metabase.yaml` + `deploy/compose.metabase.lan.yaml` + `deploy/compose.n8n.lan.yaml`, via `./scripts/compose.sh` |
 | Postgres port | published on `127.0.0.1:5432` | not published |
 | Metabase | `127.0.0.1:3000`, reached directly | `127.0.0.1:3000`, reached through Caddy |
 | Ingest | `run --rm ingest` by hand | `barkeep-ingest.timer` |
@@ -213,10 +213,12 @@ Prove it with the reader production actually uses, not with `sudo cat`:
 `16` is the only acceptable answer. `Permission denied` means the owner and mode
 are wrong; any other number means the password itself is malformed or truncated.
 
-Build and start. The `edge` network is created once and survives `down`:
+Build and start. The `edge` and `barkeep_data` networks are created once and
+survive `down`:
 
 ```bash
 sudo -u barkeep docker network create edge 2>/dev/null || true
+sudo -u barkeep docker network create barkeep_data 2>/dev/null || true
 ./scripts/compose.sh --profile ingest build
 ./scripts/compose.sh up -d
 ```
@@ -231,12 +233,13 @@ containers; they are one-shot jobs driven by `run --rm` or the timers.
 
 `./scripts/compose.sh` is a thin wrapper around
 `docker compose -f compose.yaml -f compose.metabase.yaml
--f deploy/compose.metabase.lan.yaml`. Use it for every production command: the
-two override files are what attach `metabase` to the `edge` network, so any
-command that recreates the container without them puts it somewhere Caddy
-cannot reach and the next request is a `502`. The wrapper cds to the checkout,
-so it works from any directory, and the explicit `-f` form still works and means
-the same thing.
+-f deploy/compose.metabase.lan.yaml -f deploy/compose.n8n.lan.yaml`. Use it
+for every production command: the override files are what attach `metabase` to
+`edge` and `db` to `barkeep_data`. Any command that recreates a container
+without them puts Metabase somewhere Caddy cannot reach (the next request is a
+`502`) or detaches Postgres from n8n. The wrapper cds to the checkout, so it
+works from any directory, and the explicit `-f` form still works and means the
+same thing.
 
 Check:
 
@@ -552,17 +555,20 @@ Schema changes apply on the next ingest or backfill run. To apply them now:
 ./scripts/compose.sh --profile ingest run --rm migrate
 ```
 
-The two override files matter on every command that can recreate a container,
-including `run`: `compose.metabase.yaml` supplies the Metabase service and
-`deploy/compose.metabase.lan.yaml` attaches it to `edge`. `./scripts/compose.sh`
-supplies both so this cannot be got wrong by hand; check with:
+The override files matter on every command that can recreate a container,
+including `run`: `compose.metabase.yaml` supplies the Metabase service,
+`deploy/compose.metabase.lan.yaml` attaches it to `edge`, and
+`deploy/compose.n8n.lan.yaml` attaches `db` to `barkeep_data`. `./scripts/compose.sh`
+supplies all three so this cannot be got wrong by hand; check with:
 
 ```bash
 ./scripts/compose.sh config | sed -n '/^  metabase:/,/^  [a-z]/p' | grep -c 'edge: null'
+./scripts/compose.sh config | sed -n '/^  db:/,/^  [a-z]/p' | grep -c 'barkeep_data:'
 ```
 
-`1` means attached, `0` means Metabase is off `edge` and Caddy will answer
-`502`.
+The first must print `1` (Metabase attached to `edge`; otherwise Caddy answers
+`502`), the second at least `1` (`db` attached to `barkeep_data`; otherwise n8n
+cannot resolve the database).
 
 ### Upgrading Metabase
 
@@ -671,6 +677,33 @@ The proxy verifies attestation against Tinfoil's servers, so this container need
 Unlike a model on the LAN, prompts and the schema metadata Metabase sends leave
 this host; that is the trade for not running a model yourself.
 
+### n8n Postgres access
+
+n8n runs in the `homelab` Compose project and stays on `edge` for its own
+webhooks and integrations. It must not reach Postgres through `edge`: instead
+`deploy/compose.n8n.lan.yaml` attaches `db` to the separate external
+`barkeep_data` network, and the n8n service joins that network as an external
+network in its own Compose file. From there the database host is `db`, port
+`5432`, database `barkeep`.
+
+Log in as `n8n_reader` (migration `009`), not as the `barkeep` owner role. Like
+`metabase_reader`, it is a `LOGIN` in `analytics_reader`: it reads the
+`analytics` views and cannot see `core`. Set its password once, out of band:
+
+```bash
+./scripts/compose.sh exec db psql -U barkeep -d barkeep \
+  -c '\password n8n_reader'
+```
+
+Confirm the path from the n8n container itself before changing credentials:
+
+```bash
+docker exec <n8n-container> getent hosts db
+```
+
+An empty answer means n8n is not on `barkeep_data` or `db` was not recreated
+with the override; `getaddrinfo EAI_AGAIN db` in n8n is the same symptom.
+
 ## 10. Troubleshooting
 
 | Symptom | Likely cause |
@@ -682,6 +715,7 @@ this host; that is the trade for not running a model yourself.
 | Ingest prints `note: no report mail matched` | the label is empty or the Gmail filter is not applying it; check the filter, and check Spam — filters skip spam unless the filter says otherwise |
 | Ingest prints `warning: newest loaded report is N days old` | mail is arriving somewhere the poller does not look: wrong label, wrong mailbox, or `IMAP_SENDER` no longer matching |
 | `502` from Caddy | Metabase not on `edge`: restart with `./scripts/compose.sh up -d`, then run the config check in §9 before blaming Caddy |
+| n8n `getaddrinfo EAI_AGAIN db` | n8n not on `barkeep_data`, or `db` not attached to it: the n8n Compose project must join `barkeep_data` as an external network, and `./scripts/compose.sh config` must show `db` on it |
 | Certificate warning in the browser | Caddy's root CA not installed on that device (step 5) |
 | `no such host` for `barkeep.roadkill.lan` | Pi-hole record missing, or the client caches the old answer |
 | Timer never fires | `systemctl list-timers barkeep-ingest.timer`; blank `NEXT` means not enabled |

@@ -687,14 +687,20 @@ number (so it classifies as a card), a second card brand, and a post-midnight
   network for a reverse proxy in another Compose project. It publishes nothing
   new; loopback stays for SSH tunnels. The proxy and the related inference proxy
   live in `derekmiller/homelab`, not here.
+- `deploy/compose.n8n.lan.yaml` attaches `db` to the external `barkeep_data`
+  network so n8n (its own Compose project on `edge`) can reach Postgres without
+  putting the database on `edge`. n8n logs in as `n8n_reader`, an
+  analytics-scoped `LOGIN` created by migration `009`, with its password set out
+  of band like `metabase_reader`.
 - `scripts/compose.sh` is the production entry point. It runs
   `docker compose -f compose.yaml -f compose.metabase.yaml
-  -f deploy/compose.metabase.lan.yaml`, cds to the checkout so it works from any
-  directory, and passes arguments and exit status through unchanged.
+  -f deploy/compose.metabase.lan.yaml -f deploy/compose.n8n.lan.yaml`, cds to
+  the checkout so it works from any directory, and passes arguments and exit
+  status through unchanged.
   `barkeep-ingest.service` calls it directly and `scripts/backup.sh` goes
   through it, so "the production stack" is defined once. Workstation commands
-  keep naming `compose.yaml` and `compose.dev.yaml` explicitly: there is no
-  `edge` network on a laptop.
+  keep naming `compose.yaml` and `compose.dev.yaml` explicitly: there are no
+  `edge` or `barkeep_data` networks on a laptop.
 - `ingest` runs migrations then one poll pass and exits; trigger daily from a
   host timer (`deploy/barkeep-ingest.service`/`.timer`). No in-container loop.
 - `scripts/backup.sh` dumps only the `barkeep` database, verifies the gzip and
