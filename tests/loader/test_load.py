@@ -716,6 +716,36 @@ def test_metabase_reader_is_a_login_limited_to_analytics(
             conn.execute("SELECT count(*) FROM core.report")
 
 
+def test_n8n_reader_is_a_login_limited_to_analytics(
+    conn: psycopg.Connection,
+) -> None:
+    """n8n gets its own analytics-scoped login, separate from metabase_reader."""
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    can_login, inherits = conn.execute(
+        """
+        SELECT r.rolcanlogin,
+               pg_has_role('n8n_reader', 'analytics_reader', 'MEMBER')
+        FROM pg_roles r
+        WHERE r.rolname = 'n8n_reader'
+        """
+    ).fetchone()
+    assert can_login is True
+    assert inherits is True
+
+    with conn.transaction():
+        conn.execute("SET LOCAL ROLE n8n_reader")
+        count = conn.execute(
+            "SELECT count(*) FROM analytics.v_sale_line"
+        ).fetchone()[0]
+    assert count == 5
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE n8n_reader")
+            conn.execute("SELECT count(*) FROM core.report")
+
+
 # ---------------------------------------------------------------------------
 # Payments detail report family.
 # ---------------------------------------------------------------------------

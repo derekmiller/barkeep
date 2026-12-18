@@ -1,0 +1,24 @@
+# LAN deployment override: puts Postgres on a narrow external network for n8n,
+# which runs as its own Compose project on the same host and needs to reach the
+# database without joining the barkeep project's default network.
+#
+#   docker network create barkeep_data            # once, on the host
+#   docker compose -f compose.yaml -f compose.metabase.yaml \
+#     -f deploy/compose.metabase.lan.yaml \
+#     -f deploy/compose.n8n.lan.yaml up -d
+#
+# Postgres does not belong on `edge`: that network exists for services Caddy
+# proxies to, and every container on it could reach the database. A dedicated
+# network limits direct access to the containers deliberately attached to it.
+# `db` stays on the project default network too, so migrate/ingest/backfill and
+# Metabase keep using the `db` service name. No port is published.
+services:
+  db:
+    networks:
+      - default
+      - barkeep_data
+
+networks:
+  barkeep_data:
+    external: true
+    name: barkeep_data
