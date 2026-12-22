@@ -30,7 +30,7 @@ services:
     # start, and there is no downgrade short of restoring a backup. `latest`
     # would make that happen on whichever day a host happened to pull. Upgrade
     # deliberately, after a backup — see deploy/README.md.
-    image: metabase/metabase:v0.65.8.2
+    image: metabase/metabase:v0.66.2.3
     ports:
       # Bound to loopback: put a TLS reverse proxy in front in production.
       - "127.0.0.1:3000:3000"
