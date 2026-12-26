@@ -4,26 +4,21 @@ Two environments share one image:
 
 | | Workstation (macOS) | Production (Linux host `roadkill`) |
 |---|---|---|
-| Compose files | `compose.yaml` + `compose.dev.yaml` | `compose.yaml` + `compose.metabase.yaml` + `deploy/compose.metabase.lan.yaml` + `deploy/compose.n8n.lan.yaml`, via `./scripts/compose.sh` |
+| Compose files | `compose.yaml` + `compose.dev.yaml` | `compose.yaml` + `deploy/compose.n8n.lan.yaml`, via `./scripts/compose.sh` |
 | Postgres port | published on `127.0.0.1:5432` | not published |
-| Metabase | `127.0.0.1:3000`, reached directly | `127.0.0.1:3000`, reached through Caddy |
 | Ingest | `run --rm ingest` by hand | `barkeep-ingest.timer` |
 | Backups | the laptop's own backups | `barkeep-backup.timer` |
 
 Production topology on `roadkill`:
 
 ```
-        Pi-hole DNS                    Caddy (project: edge)
-   barkeep.roadkill.lan  ──┐        ┌────────────────────────┐
-   roadkill.lan          ──┴───────▶│ :80 :443, tls internal │
-                                     └───────────┬────────────┘
-                                                 │ edge network
-   ┌─────────────────────────────────────────────▼──────────────┐
-   │ project: barkeep                                           │
-   │   metabase  ──▶ :3000 (loopback published, for tunnels)    │
-   │   db        ──▶ Postgres, unpublished                      │
-   │   ingest    ──▶ one IMAP pass, run by a systemd timer      │
-   └────────────────────────────────────────────────────────────┘
+   project: barkeep
+     db      ──▶ Postgres, unpublished
+     ingest  ──▶ one IMAP pass, run by a systemd timer
+
+   db also joins the external `barkeep_data` network, so BI tools and
+   automation (Metabase and n8n, in derekmiller/homelab) reach the analytics
+   views without exposing Postgres on `edge`.
 ```
 
 Run the steps in order; each ends with a check that must pass before the next
@@ -95,17 +90,10 @@ another service, do not assume `ufw` is protecting its published port.
 
 ## 2. DNS
 
-In Pi-hole (Local DNS → DNS Records), one A record per name, all pointing at the
-host:
-
-```
-roadkill.lan          -> 192.168.0.231
-barkeep.roadkill.lan  -> 192.168.0.231
-```
-
-Also set a DHCP reservation for that address. A DNS record is only as stable as
-the lease: if the address moves, the name resolves to whatever took it, which is
-worse than a name that fails.
+Barkeep publishes no site name and no port; the host's DNS records, TLS, and
+reverse proxy belong to `derekmiller/homelab`. Set a DHCP reservation for the
+host address if one is not already in place: a DNS record is only as stable as
+the lease.
 
 ## 3. Deploy barkeep
 
@@ -213,11 +201,10 @@ Prove it with the reader production actually uses, not with `sudo cat`:
 `16` is the only acceptable answer. `Permission denied` means the owner and mode
 are wrong; any other number means the password itself is malformed or truncated.
 
-Build and start. The `edge` and `barkeep_data` networks are created once and
-survive `down`:
+Build and start. The `barkeep_data` network is created once and survives
+`down`:
 
 ```bash
-sudo -u barkeep docker network create edge 2>/dev/null || true
 sudo -u barkeep docker network create barkeep_data 2>/dev/null || true
 ./scripts/compose.sh --profile ingest build
 ./scripts/compose.sh up -d
@@ -227,29 +214,23 @@ sudo -u barkeep docker network create barkeep_data 2>/dev/null || true
 sit behind that profile, and Compose only acts on active services, so without it
 the command reports `No services to build` and leaves you with no image.
 
-`up -d` deliberately omits the profile — it starts `db` and `metabase` only.
+`up -d` deliberately omits the profile — it starts `db` only.
 Adding `--profile ingest` here would launch `ingest` and `backfill` as
 containers; they are one-shot jobs driven by `run --rm` or the timers.
 
 `./scripts/compose.sh` is a thin wrapper around
-`docker compose -f compose.yaml -f compose.metabase.yaml
--f deploy/compose.metabase.lan.yaml -f deploy/compose.n8n.lan.yaml`. Use it
-for every production command: the override files are what attach `metabase` to
-`edge` and `db` to `barkeep_data`. Any command that recreates a container
-without them puts Metabase somewhere Caddy cannot reach (the next request is a
-`502`) or detaches Postgres from n8n. The wrapper cds to the checkout, so it
-works from any directory, and the explicit `-f` form still works and means the
-same thing.
+`docker compose -f compose.yaml -f deploy/compose.n8n.lan.yaml`. Use it for
+every production command: the override attaches `db` to `barkeep_data`. Any
+command that recreates `db` without it detaches Postgres from n8n and Metabase.
+The wrapper cds to the checkout, so it works from any directory, and the
+explicit `-f` form still works and means the same thing.
 
 Check:
 
 ```bash
-./scripts/compose.sh ps                                  # db healthy, metabase up
-curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/health
+./scripts/compose.sh ps                                  # db healthy
+./scripts/compose.sh exec -T db pg_isready -U barkeep -d barkeep
 ```
-
-Expect `200`. Metabase's first start runs its own migrations and takes a minute;
-`./scripts/compose.sh logs -f metabase` shows `Metabase Initialization COMPLETE`.
 
 ### The BI login
 
@@ -257,7 +238,8 @@ Metabase reads the data through a `LOGIN` role that is limited to the
 `analytics` views (`metabase_reader`, created by migration `005`). Connecting as
 the database owner works and looks fine, which is exactly why this exists: the
 owner can read `core`, so the "analytics is the public contract" rule would only
-be a convention.
+be a convention. Metabase runs as its own stack in `derekmiller/homelab` and
+joins `barkeep_data` to reach this database.
 
 The migration deliberately sets no password — a numbered SQL file is committed.
 Set it once, with `psql`'s `\password`, which prompts and sends only the hash:
@@ -268,9 +250,9 @@ Set it once, with `psql`'s `\password`, which prompts and sends only the hash:
 ```
 
 Then in Metabase: **Admin → Databases → Add a database**, type **PostgreSQL**,
-host `db` (the Compose service name; `localhost` is the Metabase container),
-port `5432`, database `barkeep`, user `metabase_reader`, and that password.
-Leave "use an SSH tunnel" off.
+host `db` (the service name on `barkeep_data`; `localhost` is the Metabase
+container), port `5432`, database `barkeep`, user `metabase_reader`, and that
+password. Leave "use an SSH tunnel" off.
 
 The connection's **Browse** list shows `analytics` only. If it shows `core`,
 Metabase is still connected as the owner — fix the existing database's
@@ -349,79 +331,7 @@ the line table still holds them:
 If the backfill reports `0 files`, the directory is empty — the mount is
 read-only and silently accepts nothing.
 
-## 5. Edge proxy
-
-Caddy, TLS, and the host's DNS names are not in this repo: they front every
-service on the host, so they live in
-[`derekmiller/homelab`](https://github.com/derekmiller/homelab), deployed at
-`/opt/homelab/hosts/roadkill`. Barkeep's only stake in that repo is one site
-block, and this is all of it:
-
-```
-barkeep.roadkill.lan {
-	tls internal
-	reverse_proxy metabase:3000
-}
-```
-
-Deploy it, and keep it updated, from that repo:
-
-```bash
-sudo mkdir -p /opt/homelab && sudo chown "$USER": /opt/homelab
-git clone https://github.com/derekmiller/homelab.git /opt/homelab
-cd /opt/homelab/hosts/roadkill && docker compose up -d
-```
-
-HTTPS, not SSH: the repo is public and the host only pulls, so it needs no
-GitHub key. Updates work the same way, unauthenticated.
-
-Then trust Caddy's local CA on the devices you browse from, or every page warns.
-The homelab repo generates that certificate rather than tracking it:
-`hosts/roadkill/pki/make-bundle.sh` writes `pki/caddy-root.crt` — plus
-`pki/bundle.pem`, which is what containers trust — and prints its subject,
-expiry, and SHA-256. Run it on the host:
-
-```bash
-cd /opt/homelab/hosts/roadkill/pki && ./make-bundle.sh
-```
-
-Both files are gitignored on purpose: they belong to one CA on one host, and a
-committed copy would go stale the moment Caddy's data volume is rebuilt. If you
-would rather not keep a copy at all, read the root straight out of the running
-container (by name, so there is no need to `cd` into the right Compose project):
-
-```bash
-docker exec edge-caddy-1 \
-  cat /data/caddy/pki/authorities/local/root.crt > /tmp/caddy-root.crt
-openssl x509 -in /tmp/caddy-root.crt -noout -subject -dates -fingerprint -sha256
-```
-
-Copy that to the device you browse from and compare the fingerprint with the one
-`make-bundle.sh` printed. A mismatch means Caddy's data volume was recreated and
-every installed copy is stale.
-
-- macOS: double-click it, add to the **System** keychain, then set it to *Always
-  Trust*.
-- iOS: AirDrop it, install the profile, then Settings → General → About →
-  Certificate Trust Settings → enable full trust.
-
-Verify from a laptop, not the host:
-
-```bash
-curl -fsS -o /dev/null -w '%{http_code}\n' https://barkeep.roadkill.lan/api/health
-```
-
-`200` means DNS, TLS, the `edge` network, and Metabase all agree. A `502` means
-Caddy cannot reach `metabase:3000` — usually Metabase is not on the `edge`
-network, i.e. the stack was started without `./scripts/compose.sh`.
-
-That check is from a laptop. A *container* calling the same name needs two more
-pieces of homelab configuration — the name as a network alias on Caddy, and
-`pki/bundle.pem` as its CA bundle — because inside the bridge the name resolves
-to the host's own LAN IP and the hairpin is dropped. `hosts/roadkill/README.md`
-in that repo has both, under "Containers calling a `.lan` name".
-
-## 6. Timers
+## 5. Timers
 
 Four units: the ingest and backup services, each with a daily timer.
 
@@ -473,7 +383,7 @@ socket-activated install needs `docker.socket` instead. Both units hard-code
 `/opt/barkeep`; edit `WorkingDirectory`, `Documentation`, and `ExecStart` if the
 checkout lives elsewhere.
 
-## 7. Backups
+## 6. Backups
 
 Dumps land in `/var/lib/barkeep-backup`, mode `0700`, owned by `barkeep`; 14 days
 are kept. Each dump is verified (non-empty, valid gzip, ends with pg_dump's
@@ -511,7 +421,7 @@ number, and read `0` as a failed restore, not an empty database. The dump
 includes the `analytics` views, so a restored database is immediately usable by
 BI.
 
-## 8. Cut over from the workstation
+## 7. Cut over from the workstation
 
 Two hosts polling the same mailbox into two different databases is not harmful
 but it is confusing: Metabase shows one of them while the other keeps moving.
@@ -525,7 +435,7 @@ Delete the workstation's `secrets/imap_password` if the instance is retiring, an
 revoke that app password in the Google account. The workstation's volume can stay
 as an archive; do not point its Metabase at production.
 
-## 9. Routine operations
+## 8. Routine operations
 
 | Task | Command |
 |---|---|
@@ -535,7 +445,6 @@ as an archive; do not point its Metabase at production.
 | Query the database | `./scripts/compose.sh exec db psql -U barkeep -d barkeep` |
 | Upgrade the code | see [Upgrading](#upgrading) |
 | Apply new migrations | `./scripts/compose.sh --profile ingest run --rm migrate` |
-| Edge proxy changes | `cd /opt/homelab/hosts/roadkill && docker compose up -d` |
 
 ### Upgrading
 
@@ -555,127 +464,17 @@ Schema changes apply on the next ingest or backfill run. To apply them now:
 ./scripts/compose.sh --profile ingest run --rm migrate
 ```
 
-The override files matter on every command that can recreate a container,
-including `run`: `compose.metabase.yaml` supplies the Metabase service,
-`deploy/compose.metabase.lan.yaml` attaches it to `edge`, and
-`deploy/compose.n8n.lan.yaml` attaches `db` to `barkeep_data`. `./scripts/compose.sh`
-supplies all three so this cannot be got wrong by hand; check with:
+The override file matters on every command that can recreate `db`, including
+`run`: `deploy/compose.n8n.lan.yaml` attaches `db` to `barkeep_data`, and
+`./scripts/compose.sh` supplies it so this cannot be got wrong by hand; check
+with:
 
 ```bash
-./scripts/compose.sh config | sed -n '/^  metabase:/,/^  [a-z]/p' | grep -c 'edge: null'
 ./scripts/compose.sh config | sed -n '/^  db:/,/^  [a-z]/p' | grep -c 'barkeep_data:'
 ```
 
-The first must print `1` (Metabase attached to `edge`; otherwise Caddy answers
-`502`), the second at least `1` (`db` attached to `barkeep_data`; otherwise n8n
-cannot resolve the database).
-
-### Upgrading Metabase
-
-`compose.metabase.yaml` pins an exact Metabase version. A new version migrates its
-application database (dashboards, questions, users) in place on first start, and
-an older version refuses to start against a newer schema — so there is no
-downgrade except restoring a backup. Never pin backwards, and back up first:
-
-```bash
-cd /opt/barkeep
-# The version that is actually running, asked of Metabase itself.
-curl -fsS http://127.0.0.1:3000/api/session/properties \
-  | grep -o '"tag":"v[^"]*"' || echo "could not read the running version"
-sudo systemctl start barkeep-backup
-```
-
-Do not read the version from `docker inspect … .Config.Image`: that prints the
-reference the container was *created* with — on a host installed from `latest`
-it prints `metabase/metabase:latest`, which is the question, not the answer.
-
-The version it prints must be **older than or equal to** the new pin. A host
-that started from `latest` may already be ahead of an older pin; check before
-editing anything. Then change the `image:` tag, and:
-
-```bash
-./scripts/compose.sh pull metabase
-./scripts/compose.sh up -d metabase
-./scripts/compose.sh logs -f metabase
-```
-
-Wait for `Metabase Initialization COMPLETE`. The first start after a version
-change runs migrations and can take a few minutes; interrupting it is how a
-half-migrated application database happens.
-
-### Metabase AI against a LAN model
-
-Metabase's AI features take any OpenAI-compatible endpoint, which is how you
-point them at a model on another machine (Open WebUI, Ollama, vLLM). Metabase
-refuses private addresses unless told otherwise, so a compromised admin account
-cannot redirect the LLM call at the database host or at loopback.
-
-Set the narrowest value that works, and only if you actually use the feature:
-
-```bash
-# /opt/barkeep/.env
-MB_LLM_ALLOWED_NETWORKS=allow-private
-```
-
-then recreate — the variable is read from the environment at start, so
-`restart` does not apply it:
-
-```bash
-./scripts/compose.sh up -d metabase
-./scripts/compose.sh exec -T metabase \
-  printenv MB_LLM_ALLOWED_NETWORKS
-```
-
-In Metabase, the base URL is the vendor's OpenAI-compatible path — Open WebUI
-serves it under `/api`, so `http://pc.lan:8080/api`, with the key from Open WebUI
-→ Settings → Account → API Keys. Check the endpoint from a container before
-blaming the guard:
-
-```bash
-docker run --rm --network barkeep_default curlimages/curl \
-  -sS --max-time 5 http://pc.lan:8080/api/version
-```
-
-`allow-private` permits every RFC1918 destination, not just the model, and the
-feature sends table and column metadata (and sample rows when it needs them) to
-that endpoint. A model on the LAN keeps the bar's numbers on the LAN; a weak one
-produces plausible wrong SQL that still has to be reviewed.
-
-### Tinfoil proxy
-
-Tinfoil's proxy is an OpenAI-compatible endpoint in front of their verifiable
-inference, so Metabase can be pointed at it without a model running anywhere on
-the LAN. It is **not** part of the pipeline and does not belong in `compose.yaml`:
-it is host infrastructure, like Caddy, and it lives in the same
-[`homelab`](https://github.com/derekmiller/homelab) repo as
-`hosts/roadkill/compose.tinfoil.yaml`. It runs as its own Compose project
-(`name: tinfoil`), so it never interferes with the Caddy stack:
-
-```bash
-cd /opt/homelab/hosts/roadkill
-docker compose -f compose.tinfoil.yaml up -d
-docker compose -f compose.tinfoil.yaml ps
-```
-
-It joins the external `edge` network, which Metabase already joins through
-`deploy/compose.metabase.lan.yaml`. Test it from that network rather than from the host,
-because that is the path Metabase actually uses:
-
-```bash
-docker run --rm --network edge curlimages/curl \
-  -sS --max-time 10 http://tinfoil:3301/v1/models
-```
-
-The `127.0.0.1:3301` publish is for `curl` while debugging; nothing on the LAN
-can reach it, and `ufw` needs no change. In Metabase the base URL is
-`http://tinfoil:3301/v1` and the model is one of the ids that `/v1/models`
-returned. `MB_LLM_ALLOWED_NETWORKS=allow-private` covers it, since Docker bridge
-addresses are RFC1918.
-
-The proxy verifies attestation against Tinfoil's servers, so this container needs
-**outbound** access to the internet — the one direction `ufw` does not restrict.
-Unlike a model on the LAN, prompts and the schema metadata Metabase sends leave
-this host; that is the trade for not running a model yourself.
+It must print at least `1` (`db` attached to `barkeep_data`; otherwise n8n and
+Metabase cannot resolve the database).
 
 ### n8n Postgres access
 
@@ -704,7 +503,20 @@ docker exec <n8n-container> getent hosts db
 An empty answer means n8n is not on `barkeep_data` or `db` was not recreated
 with the override; `getaddrinfo EAI_AGAIN db` in n8n is the same symptom.
 
-## 10. Troubleshooting
+### Metabase Postgres access
+
+Metabase uses the same `db` host on `barkeep_data` as `metabase_reader`
+(migration `005`), with its own password set out of band:
+
+```bash
+./scripts/compose.sh exec db psql -U barkeep -d barkeep \
+  -c '\password metabase_reader'
+```
+
+Its application database, application configuration, Caddy site, and backups
+live in `derekmiller/homelab` under `hosts/roadkill/metabase/`.
+
+## 9. Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
@@ -714,18 +526,14 @@ with the override; `getaddrinfo EAI_AGAIN db` in n8n is the same symptom.
 | IMAP `[AUTHENTICATIONFAILED]` | the app password is not exactly 16 bytes: `sudo stat -c '%s bytes' secrets/imap_password` catches a trailing newline (17) or Google's grouped display with spaces (19) |
 | Ingest prints `note: no report mail matched` | the label is empty or the Gmail filter is not applying it; check the filter, and check Spam — filters skip spam unless the filter says otherwise |
 | Ingest prints `warning: newest loaded report is N days old` | mail is arriving somewhere the poller does not look: wrong label, wrong mailbox, or `IMAP_SENDER` no longer matching |
-| `502` from Caddy | Metabase not on `edge`: restart with `./scripts/compose.sh up -d`, then run the config check in §9 before blaming Caddy |
 | n8n `getaddrinfo EAI_AGAIN db` | n8n not on `barkeep_data`, or `db` not attached to it: the n8n Compose project must join `barkeep_data` as an external network, and `./scripts/compose.sh config` must show `db` on it |
-| Certificate warning in the browser | Caddy's root CA not installed on that device (step 5) |
-| `no such host` for `barkeep.roadkill.lan` | Pi-hole record missing, or the client caches the old answer |
 | Timer never fires | `systemctl list-timers barkeep-ingest.timer`; blank `NEXT` means not enabled |
 | Backfill loads `0 files` | `data/raw` empty on the host |
 | `PermissionError: … '/data/raw'` | corpus not readable by the container's UID 10001; `sudo chmod -R a+rX data/raw` |
 | `No services to build` | `build` ran without `--profile ingest`; Compose skips profile-gated services |
-| Metabase AI: `host … is on a network Metabase is not allowed to connect to` | `MB_LLM_ALLOWED_NETWORKS=allow-private` in `.env`, then `up -d metabase` to recreate (not `restart`) |
 | Days doubled under two venues | `BARKEEP_VENUE_ALIASES` missing from the host `.env` |
 
-## 11. Dependency updates
+## 10. Dependency updates
 
 Pinned versions are bumped by pull request, not by a program on the host.
 Renovate runs as a GitHub Action (`.github/workflows/renovate.yml`) — here and in
@@ -746,7 +554,7 @@ Two costs of running on Actions:
 - A scheduled workflow is **disabled after 60 days without repository activity**.
   If PRs stop, run `gh workflow list --all` before suspecting the configuration.
 - **This repo has no CI.** A dependency PR is verified by hand: `pytest` for the
-  Python dependencies, and the §9 upgrade steps for an image tag. Nothing merges
+  Python dependencies, and the §8 upgrade steps for an image tag. Nothing merges
   itself for exactly that reason.
 
 It manages:
@@ -754,7 +562,6 @@ It manages:
 | File | What |
 |---|---|
 | `compose.yaml` | `postgres:16` |
-| `compose.metabase.yaml` | `metabase/metabase:v0.65.6.3` |
 | `Dockerfile` | `python:3.12-slim` |
 | `pyproject.toml` | `psycopg[binary]`, `pytest`, `setuptools` |
 
@@ -765,12 +572,10 @@ dashboard lists those updates as ignored; bump them by hand, keeping the
 commit-sha pin in `renovate.yml` rather than switching it to a tag.
 
 The `build: .` services have no image tag, so they are ignored — that is
-correct, and they are rebuilt by the upgrade steps in §9, not by Renovate.
+correct, and they are rebuilt by the upgrade steps in §8, not by Renovate.
 
 **A merged PR is not a deployment.** Nothing restarts. The host still does
-`git pull` and `up -d` as in §9, which is the whole reason this is safe for
-Metabase: its PR carries a `needs-backup` label and §9's backup-then-upgrade
-sequence still applies.
+`git pull` and `up -d` as in §8.
 
 ### Deliberate exceptions
 
@@ -782,9 +587,6 @@ sequence still applies.
   Renovate's rules, so a majors-only rule would have let it through. Moving the
   interpreter means rebuilding the image and re-checking `psycopg`'s binary
   wheels; do it as a deliberate edit, then run the suite.
-- **Metabase** is never auto-merged: `automerge` is off everywhere, and it has
-  to stay off for Metabase in particular, because it migrates its application
-  database in place and refuses to start against a newer schema.
 - **`requires-python`** is left alone; it is a supported-versions floor, not a
   dependency.
 
@@ -810,10 +612,9 @@ Two caveats, both real:
   are on.
 - **Coverage is per-ecosystem, not per-image.** The Python dependencies
   (`psycopg`, `pytest`, `setuptools`) are well covered. Advisory data for a
-  pinned container tag like `metabase/metabase:v0.65.6.3` is thin, so treat
-  silence there as "no advisory found", never as "known safe". Metabase and
-  Postgres are upgraded on their own schedule regardless — see §9 and the
-  postgres rule above.
+  pinned container tag like `postgres:16` is thin, so treat silence there as
+  "no advisory found", never as "known safe". Postgres is upgraded on its own
+  schedule regardless — see the postgres rule above.
 
 A security PR still gets reviewed and merged by hand, and merging still does not
 deploy. The urgent lane shortens *detection*, not the decision.
@@ -822,9 +623,6 @@ deploy. The urgent lane shortens *detection*, not the decision.
 
 - Check the Dependency Dashboard issue before anything else: it lists what
   Renovate found, what it skipped, and why.
-- A tag Renovate cannot order (Metabase's four-part `v0.65.6.3`) may be reported
-  as "unsupported" rather than bumped. That is a detection failure, not "up to
-  date" — read the dashboard rather than trusting silence.
 - Registry lookups are anonymous, so Docker Hub can rate-limit them. If PRs stop
   across the board, that is the first suspect.
 
