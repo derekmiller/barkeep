@@ -2,8 +2,8 @@
 
 Turns TouchBistro `DetailedSales` and `Payments(Detail)` daily CSV exports into
 queryable Postgres, so a bar's sales and tender history can be charted in any BI
-tool without anyone touching a spreadsheet. Metabase is the recommended tool, but
-it is optional and lives in a separate Compose file.
+tool without anyone touching a spreadsheet. Metabase is the recommended tool; it
+is a separate stack in the homelab repository, not part of this one.
 
 ```
 TouchBistro scheduled reports (email, CSV attachments)
@@ -54,12 +54,11 @@ src/barkeep/
                           parse.py payments.py
   loader/                 db.py load.py migrate.py secrets.py venues.py
   ingest/                 imap.py attachments.py __main__.py
-scripts/                  backfill.py backup.sh preflight.sh
-deploy/                   runbook, systemd units, Metabase LAN compose override
+scripts/                  backfill.py backup.sh compose.sh preflight.sh
+deploy/                   runbook, systemd units, n8n network override
 docs/                     analytics-contract.md
 tests/                    parser/, loader/, ingest/ + fixtures
 compose.yaml              db + migrate/ingest/backfill (ingest profile)
-compose.metabase.yaml     optional Metabase stack
 ```
 
 ## Quick start
@@ -139,8 +138,6 @@ scheduler. Something external runs it daily.
 ```bash
 cp .env.example .env
 docker compose -f compose.yaml -f compose.dev.yaml up -d db
-# optional BI tool:
-docker compose -f compose.yaml -f compose.metabase.yaml -f compose.dev.yaml up -d metabase
 docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm migrate
 docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm backfill
 ```
@@ -218,10 +215,10 @@ Copy `.env.example` to `.env`. The values that matter:
 
 ## Deployment
 
-Production is an always-on Linux host running Docker Compose, with an optional
-Metabase stack behind a reverse proxy and two systemd timers (ingest, backup):
+Production is an always-on Linux host running Docker Compose with two systemd
+timers (ingest, backup):
 [`deploy/README.md`](deploy/README.md) is the runbook — host provisioning, the
-secret file's exact ownership and length, TLS, backups, and upgrades.
+secret file's exact ownership and length, backups, and upgrades.
 
 ## Where the rules live
 
