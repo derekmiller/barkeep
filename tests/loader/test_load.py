@@ -780,6 +780,54 @@ def test_n8n_reader_is_a_login_limited_to_analytics(
             conn.execute("SELECT count(*) FROM core.report")
 
 
+def test_agent_reader_is_a_login_limited_to_analytics(
+    conn: psycopg.Connection,
+) -> None:
+    """The agent login reads analytics only and is constrained by role defaults."""
+    load_file(conn, _clean_bytes(), CLEAN_FILENAME)
+
+    can_login, inherits = conn.execute(
+        """
+        SELECT r.rolcanlogin,
+               pg_has_role('agent_reader', 'analytics_reader', 'MEMBER')
+        FROM pg_roles r
+        WHERE r.rolname = 'agent_reader'
+        """
+    ).fetchone()
+    assert can_login is True
+    assert inherits is True
+
+    settings = {
+        row[0].split("=", 1)[0]
+        for row in conn.execute(
+            """
+            SELECT config
+            FROM pg_db_role_setting AS s
+            JOIN pg_roles AS r ON r.oid = s.setrole
+            CROSS JOIN LATERAL unnest(s.setconfig) AS config
+            WHERE r.rolname = 'agent_reader' AND s.setdatabase = 0
+            """
+        ).fetchall()
+    }
+    assert {
+        "default_transaction_read_only",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+    } <= settings
+
+    with conn.transaction():
+        conn.execute("SET LOCAL ROLE agent_reader")
+        count = conn.execute(
+            "SELECT count(*) FROM analytics.v_sale_line"
+        ).fetchone()[0]
+    assert count == 5
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE agent_reader")
+            conn.execute("SELECT count(*) FROM core.report")
+
+
 # ---------------------------------------------------------------------------
 # Payments detail report family.
 # ---------------------------------------------------------------------------

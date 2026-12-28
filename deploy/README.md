@@ -524,6 +524,20 @@ Metabase uses the same `db` host on `barkeep_data` as `metabase_reader`
 Its application database, application configuration, Caddy site, and backups
 live in `derekmiller/homelab` under `hosts/roadkill/metabase/`.
 
+### Agent Postgres access
+
+Postgres MCP Pro connects over `barkeep_data` as `agent_reader` (migration
+`011`), a separate `LOGIN` in `analytics_reader` with the same `analytics`-only
+boundary as `metabase_reader` and `n8n_reader`. The role also sets
+`default_transaction_read_only`, a 30-second `statement_timeout`, and a
+60-second `idle_in_transaction_session_timeout` as defence in depth. Set its
+password once, out of band:
+
+```bash
+./scripts/compose.sh exec db psql -U barkeep -d barkeep \
+  -c '\password agent_reader'
+```
+
 ## 9. Troubleshooting
 
 | Symptom | Likely cause |
