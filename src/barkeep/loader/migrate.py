@@ -60,6 +60,8 @@ def main() -> None:
     """CLI entry point: ``python -m barkeep.loader.migrate``."""
     dsn = os.environ.get("DATABASE_URL")
     sql_dir = os.environ.get("BARKEEP_SQL_DIR")
+    directory = Path(sql_dir) if sql_dir is not None else DEFAULT_SQL_DIR
+    sql_files = sorted(directory.glob("*.sql"))
     with connect(dsn) as conn:
         applied = apply_migrations(conn, sql_dir)
     if applied:
@@ -67,7 +69,10 @@ def main() -> None:
         for name in applied:
             print(f"  {name}")
     else:
-        print("No migrations to apply.")
+        print(
+            f"No migrations to apply ({len(sql_files)} SQL files checked "
+            f"in {directory})."
+        )
 
 
 if __name__ == "__main__":
