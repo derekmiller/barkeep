@@ -25,9 +25,9 @@ Environment=COMPOSE_PROJECT_NAME=barkeep
 # it lives).
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
 # Go through the wrapper so this unit and the documented commands resolve the
-# same stack: compose.yaml plus the LAN override that attaches metabase to the
-# `edge` network. This unit never touches metabase, but one definition of "the
-# production stack" is cheaper to keep correct than two.
+# same stack: compose.yaml plus the override that attaches `db` to
+# `barkeep_data`. One definition of "the production stack" is cheaper to keep
+# correct than two.
 ExecStart=/opt/barkeep/scripts/compose.sh --profile ingest run --rm ingest
 
 # Transient network or registry failures are worth retrying; the poller exits 1

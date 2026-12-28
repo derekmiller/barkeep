@@ -88,14 +88,14 @@ mem_gb=$((mem_kb / 1024 / 1024))
 if ((mem_gb >= 2)); then
     ok "${mem_gb} GiB RAM"
 else
-    note "${mem_gb} GiB RAM: Metabase needs a heap cap (JAVA_OPTS=-Xmx768m)"
+    note "${mem_gb} GiB RAM: Postgres and the ingest image need headroom"
 fi
 
 cores=$(nproc 2>/dev/null || echo 0)
 if ((cores >= 2)); then
     ok "${cores} CPUs"
 else
-    note "${cores} CPU: Metabase and Postgres will contend"
+    note "${cores} CPU: Postgres and the ingest image will contend"
 fi
 
 avail=$(df -P -B1 /var/lib/docker 2>/dev/null | awk 'NR==2 {print $4}')

@@ -32,7 +32,6 @@ barkeep/
 ├── AGENTS.md
 ├── pyproject.toml
 ├── compose.yaml
-├── compose.metabase.yaml
 ├── compose.dev.yaml
 ├── .env.example
 ├── docs/
@@ -674,33 +673,22 @@ number (so it classifies as a card), a second card brand, and a post-midnight
 - `compose.yaml` is the data platform: `db` publishes no port; `migrate`,
   `ingest`, and `backfill` sit behind the `ingest` profile, so `up -d` starts
   only the database.
-- `compose.metabase.yaml` is the **optional** BI stack (`metabase-db-init` +
-  `metabase`). Start it alongside `compose.yaml` only when Metabase is wanted.
-  Switching BI tools means not starting this file, not changing the schema.
-- Metabase is pinned to an exact version tag, never `latest`; a new version
-  migrates its application database in place. Upgrade deliberately after a
-  backup.
-- `MB_LLM_ALLOWED_NETWORKS` is passed through from `.env`, empty by default. Use
-  `allow-private`, never `allow-all`.
 - `compose.dev.yaml` publishes Postgres for host tools and tests.
-- `deploy/compose.metabase.lan.yaml` attaches `metabase` to the external `edge`
-  network for a reverse proxy in another Compose project. It publishes nothing
-  new; loopback stays for SSH tunnels. The proxy and the related inference proxy
-  live in `derekmiller/homelab`, not here.
+- This repo owns no BI tool. Metabase runs in `derekmiller/homelab` with its own
+  application database and connects here only as a consumer of Postgres.
 - `deploy/compose.n8n.lan.yaml` attaches `db` to the external `barkeep_data`
-  network so n8n (its own Compose project on `edge`) can reach Postgres without
-  putting the database on `edge`. n8n logs in as `n8n_reader`, an
-  analytics-scoped `LOGIN` created by migration `009`, with its password set out
-  of band like `metabase_reader`.
+  network so other host stacks (n8n, Metabase) can reach Postgres without
+  putting the database on `edge`. n8n logs in as `n8n_reader` (migration `009`)
+  and Metabase as `metabase_reader` (migration `005`), both analytics-scoped
+  `LOGIN`s with passwords set out of band.
 - `scripts/compose.sh` is the production entry point. It runs
-  `docker compose -f compose.yaml -f compose.metabase.yaml
-  -f deploy/compose.metabase.lan.yaml -f deploy/compose.n8n.lan.yaml`, cds to
-  the checkout so it works from any directory, and passes arguments and exit
+  `docker compose -f compose.yaml -f deploy/compose.n8n.lan.yaml`, cds to the
+  checkout so it works from any directory, and passes arguments and exit
   status through unchanged.
   `barkeep-ingest.service` calls it directly and `scripts/backup.sh` goes
   through it, so "the production stack" is defined once. Workstation commands
-  keep naming `compose.yaml` and `compose.dev.yaml` explicitly: there are no
-  `edge` or `barkeep_data` networks on a laptop.
+  keep naming `compose.yaml` and `compose.dev.yaml` explicitly: there is no
+  `barkeep_data` network on a laptop.
 - `ingest` runs migrations then one poll pass and exits; trigger daily from a
   host timer (`deploy/barkeep-ingest.service`/`.timer`). No in-container loop.
 - `scripts/backup.sh` dumps only the `barkeep` database, verifies the gzip and

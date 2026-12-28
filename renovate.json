@@ -31,11 +31,6 @@
       "enabled": false
     },
     {
-      "description": "Metabase migrates its application database in place on first start and cannot be downgraded. Never merge without a backup.",
-      "matchPackageNames": ["metabase/metabase"],
-      "labels": ["needs-backup", "manual-upgrade"]
-    },
-    {
       "description": "requires-python is a supported-versions policy, not a dependency to chase.",
       "matchManagers": ["pep621"],
       "matchDepTypes": ["requires-python"],
