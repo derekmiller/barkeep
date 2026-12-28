@@ -444,7 +444,11 @@ as an archive; do not point its Metabase at production.
 | Logs for the timer | `journalctl -u barkeep-ingest --since yesterday` |
 | Query the database | `./scripts/compose.sh exec db psql -U barkeep -d barkeep` |
 | Upgrade the code | see [Upgrading](#upgrading) |
-| Apply new migrations | `./scripts/compose.sh --profile ingest run --rm migrate` |
+| Apply new migrations | `./scripts/compose.sh --profile ingest build && ./scripts/compose.sh --profile ingest run --rm migrate` |
+
+Migration SQL is baked into the image (`COPY sql ./sql`), so `migrate` only sees
+files present when the image was built. Rebuild before migrating; an image from
+before a pull reports `No migrations to apply`.
 
 ### Upgrading
 
@@ -463,6 +467,10 @@ Schema changes apply on the next ingest or backfill run. To apply them now:
 ```bash
 ./scripts/compose.sh --profile ingest run --rm migrate
 ```
+
+This assumes the `build` step above just ran. The image bakes in `sql/`, so
+running `migrate` against the previous image silently checks only the migrations
+that image was built with and reports `No migrations to apply`.
 
 The override file matters on every command that can recreate `db`, including
 `run`: `deploy/compose.n8n.lan.yaml` attaches `db` to `barkeep_data`, and
@@ -530,6 +538,8 @@ live in `derekmiller/homelab` under `hosts/roadkill/metabase/`.
 | Timer never fires | `systemctl list-timers barkeep-ingest.timer`; blank `NEXT` means not enabled |
 | Backfill loads `0 files` | `data/raw` empty on the host |
 | `PermissionError: … '/data/raw'` | corpus not readable by the container's UID 10001; `sudo chmod -R a+rX data/raw` |
+| `PermissionError: … '/app/sql/NNN_*.sql'` | the pulled file was checked out under a restrictive umask and baked into the image unreadable by UID 10001; `chmod -R a+rX sql` and rebuild |
+| `No migrations to apply` right after a pull adds one | the image predates the pull; rebuild with `./scripts/compose.sh --profile ingest build`, then `run --rm migrate`. The migrate command prints how many SQL files the image checked |
 | `No services to build` | `build` ran without `--profile ingest`; Compose skips profile-gated services |
 | Days doubled under two venues | `BARKEEP_VENUE_ALIASES` missing from the host `.env` |
 

@@ -145,6 +145,12 @@ docker compose -f compose.yaml -f compose.dev.yaml --profile ingest run --rm bac
 `compose.dev.yaml` publishes Postgres for host-run tools. Production is
 `compose.yaml` alone, where the database publishes nothing.
 
+Those commands run from the built image, which bakes in `sql/`. After changing
+`sql/` or pulling a new migration, rebuild the ingest image first
+(`docker compose ... --profile ingest build`) and then run `migrate`; otherwise
+the container is still using the previous image's SQL files and reports
+`No migrations to apply`.
+
 ## Database
 
 `core.*` is private. It holds the facts (`report`, `sale_line`,
