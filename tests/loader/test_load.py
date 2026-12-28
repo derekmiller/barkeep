@@ -127,6 +127,40 @@ def test_views_expose_totals_and_clean_menu_group(conn: psycopg.Connection) -> N
     assert '"Important" Beers & Seltzers' == clean_group
 
 
+def test_daily_total_view_includes_a_report_with_no_lines(
+    conn: psycopg.Connection,
+) -> None:
+    lines = _clean_bytes().decode("utf-8").splitlines(keepends=True)
+    header = lines[0]
+    summary = next(csv.reader([lines[-1]]))
+    summary[0] = "REPORT SUMMARY (0 entries)"
+    for name in (
+        "Quantity",
+        "Text Modifier Amount",
+        "Pre-tax Amount",
+        "Total Amount",
+        "Item Discounts",
+        "Bill Discounts",
+        "Base Price",
+        "Actual Cost",
+        "Total Tax",
+    ):
+        summary[HEADER.index(name)] = "0.00"
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerow(summary)
+
+    load_file(conn, (header + out.getvalue()).encode("utf-8"), CLEAN_FILENAME)
+
+    row = conn.execute(
+        """
+        SELECT quantity, pre_tax_amount, total_amount, orders, line_items
+        FROM analytics.v_daily_total
+        """
+    ).fetchone()
+    # The report is the spine, so a zero-line report is a zero row, not no row.
+    assert row == (Decimal("0"), Decimal("0"), Decimal("0"), 0, 0)
+
+
 def test_fee_and_void_lines_remain_in_the_line_view(conn: psycopg.Connection) -> None:
     load_file(conn, _edge_bytes(), EDGE_FILENAME)
 
