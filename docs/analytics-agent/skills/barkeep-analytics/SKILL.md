@@ -17,7 +17,7 @@ Use this skill for every question answered from the barkeep Postgres database.
 ## 2. Pin down the question
 
 Identify:
-- **Venue.** Check `SELECT DISTINCT venue FROM analytics.v_daily_total` (and `v_daily_payment`) if not given.
+- **Venue.** Default to `Bay_Horse_Tavern` (Bay Horse Tavern) unless the user explicitly names another venue. Do not ask which venue; only inspect available venues if the user explicitly names a different one or the results look wrong.
 - **Date window.** Use explicit dates or resolve relative dates against the latest loaded `business_date`, not wall-clock today. State the dates used.
 - **Metric.** Is the user asking for `pre_tax_amount`, `total_amount`, quantity, orders, line items, payment amount, or tips? Do not silently swap them.
 - **Grain.** Day, week, month, item, category, server, order type, hour, order, tender line, or payment method.

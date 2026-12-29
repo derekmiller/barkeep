@@ -1,8 +1,10 @@
 -- Tested starter queries for the barkeep analytics agent workspace.
 --
--- Examples use venue 'Example_Venue' and fixture dates; replace the venue and
--- date literals for the live database. All dates are business dates from the
--- loaded reports, not wall-clock dates.
+-- The default venue is Bay Horse Tavern, stored as 'Bay_Horse_Tavern'. These
+-- examples use that default venue with fixture dates; replace the date literals
+-- for the live database. Only change the venue when the user explicitly names
+-- another venue. All dates are business dates from the loaded reports, not
+-- wall-clock dates.
 --
 -- Contract reminders:
 --   * Every view here excludes fee and voided lines except v_sale_line.
@@ -38,7 +40,7 @@ SELECT
 SELECT business_date, quantity, pre_tax_amount, total_amount,
        item_discounts, bill_discounts, orders, line_items
 FROM analytics.v_daily_total
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 ORDER BY business_date;
 
@@ -46,7 +48,7 @@ ORDER BY business_date;
 SELECT venue, week_start, week_end, days_with_reports, is_complete_week,
        quantity, pre_tax_amount, total_amount, orders, line_items
 FROM analytics.v_weekly_totals
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
 ORDER BY week_start DESC
 LIMIT 12;
 
@@ -54,7 +56,7 @@ LIMIT 12;
 SELECT venue, week_start, week_end, days_with_reports, is_complete_week,
        quantity, pre_tax_amount, total_amount, orders, line_items
 FROM analytics.v_weekly_totals
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND week_start >= DATE '2026-11-01'
 ORDER BY week_start;
 
@@ -62,7 +64,7 @@ ORDER BY week_start;
 SELECT venue, month_start, month_end, days_with_reports, is_complete_month,
        quantity, pre_tax_amount, total_amount, orders, line_items
 FROM analytics.v_monthly_totals
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
 ORDER BY month_start DESC
 LIMIT 12;
 
@@ -79,7 +81,7 @@ SELECT sales_category,
        SUM(bill_discounts) AS bill_discounts,
        SUM(line_items) AS line_items
 FROM analytics.v_daily_category
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 GROUP BY sales_category
 ORDER BY pre_tax_amount DESC;
@@ -93,7 +95,7 @@ SELECT server,
        SUM(total_amount) AS total_amount,
        SUM(item_discounts) AS item_discounts
 FROM analytics.v_daily_server
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 GROUP BY server
 ORDER BY pre_tax_amount DESC;
@@ -106,7 +108,7 @@ SELECT service_hour,
        SUM(pre_tax_amount) AS pre_tax_amount,
        SUM(total_amount) AS total_amount
 FROM analytics.v_hourly_sales
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 GROUP BY service_hour
 ORDER BY service_hour;
@@ -119,7 +121,7 @@ SELECT order_type,
        SUM(pre_tax_amount) AS pre_tax_amount,
        SUM(total_amount) AS total_amount
 FROM analytics.v_order
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 GROUP BY order_type
 ORDER BY pre_tax_amount DESC;
@@ -140,7 +142,7 @@ SELECT p.item_id,
 FROM analytics.v_daily_product_item AS p
 JOIN analytics.v_item_catalog AS c
   ON c.venue = p.venue AND c.item_id = p.item_id
-WHERE p.venue = 'Example_Venue'
+WHERE p.venue = 'Bay_Horse_Tavern'
   AND p.business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 GROUP BY p.item_id, c.item_name
 ORDER BY pre_tax_amount DESC
@@ -156,7 +158,7 @@ SELECT p.item_id,
 FROM analytics.v_weekly_product_item AS p
 JOIN analytics.v_item_catalog AS c
   ON c.venue = p.venue AND c.item_id = p.item_id
-WHERE p.venue = 'Example_Venue'
+WHERE p.venue = 'Bay_Horse_Tavern'
   AND p.week_start = DATE '2026-11-15'
 GROUP BY p.item_id, c.item_name, p.sales_category
 ORDER BY pre_tax_amount DESC
@@ -172,7 +174,7 @@ SELECT p.item_id,
 FROM analytics.v_monthly_product_item AS p
 JOIN analytics.v_item_catalog AS c
   ON c.venue = p.venue AND c.item_id = p.item_id
-WHERE p.venue = 'Example_Venue'
+WHERE p.venue = 'Bay_Horse_Tavern'
   AND p.month_start = DATE '2026-11-01'
 GROUP BY p.item_id, c.item_name
 ORDER BY pre_tax_amount DESC
@@ -190,7 +192,7 @@ SELECT item_id,
        SUM(modifier_pre_tax_amount) AS modifier_pre_tax_amount,
        SUM(total_amount) AS total_amount
 FROM analytics.v_daily_item
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
 GROUP BY item_id, sales_category
 ORDER BY pre_tax_amount DESC
@@ -200,7 +202,7 @@ LIMIT 20;
 -- filter one item_id directly.
 SELECT item_id, item_name, first_seen, last_seen, line_items
 FROM analytics.v_item_name_history
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
 ORDER BY item_id, first_seen, item_name;
 
 -- ---------------------------------------------------------------------------
@@ -216,7 +218,7 @@ ORDER BY item_id, first_seen, item_name;
 WITH recent_complete_weeks AS (
     SELECT week_start
     FROM analytics.v_weekly_totals
-    WHERE venue = 'Example_Venue'
+    WHERE venue = 'Bay_Horse_Tavern'
       AND is_complete_week
     ORDER BY week_start DESC
     LIMIT 4
@@ -236,7 +238,7 @@ SELECT g.item_id,
 FROM analytics.v_product_item_week_grid AS g
 JOIN recent_complete_weeks AS w
   ON w.week_start = g.week_start
-WHERE g.venue = 'Example_Venue'
+WHERE g.venue = 'Bay_Horse_Tavern'
 GROUP BY g.item_id
 HAVING SUM(g.pre_tax_amount) > 0
 ORDER BY avg_weekly_product_pre_tax DESC
@@ -247,7 +249,7 @@ LIMIT 20;
 SELECT week_start, week_end, item_name, quantity, pre_tax_amount, total_amount,
        days_present, in_sold_window, first_sold_week, last_sold_week
 FROM analytics.v_product_item_week_grid
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND item_id = '111'
   AND in_sold_window
 ORDER BY week_start;
@@ -258,7 +260,7 @@ SELECT week_start, week_end, item_name,
        pre_tax_amount, product_pre_tax_amount, modifier_pre_tax_amount,
        days_present, in_sold_window
 FROM analytics.v_item_week_grid
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND item_id = '333'
   AND in_sold_window
 ORDER BY week_start;
@@ -274,7 +276,7 @@ SELECT business_date, payment_count, distinct_bills,
        applied_to_bill, tips, surcharges, cc_tip_out_to_house,
        cash_rounding, change_given
 FROM analytics.v_daily_payment
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-19' AND DATE '2026-11-19'
 ORDER BY business_date;
 
@@ -293,7 +295,7 @@ SELECT tender_kind,
        SUM(cash_rounding) AS cash_rounding,
        SUM(change_given) AS change_given
 FROM analytics.v_daily_payment_method
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-19' AND DATE '2026-11-19'
 GROUP BY tender_kind, is_card, payment_method
 ORDER BY tender_kind, payment_method;
@@ -303,7 +305,7 @@ SELECT business_date, bill_number, order_number, payment_method, tender_kind,
        transaction_number, auth_number, payment_type,
        applied_to_bill, tip, payment_amount, change_amount, bill_date, staff
 FROM analytics.v_payment_line
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date = DATE '2026-11-19'
 ORDER BY bill_number, line_number
 LIMIT 100;
@@ -321,7 +323,7 @@ SELECT is_voided, sales_category,
        SUM(item_discounts) AS item_discounts,
        SUM(bill_discounts) AS bill_discounts
 FROM analytics.v_sale_line
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date BETWEEN DATE '2026-11-17' AND DATE '2026-11-18'
   AND (is_voided OR sales_category = 'Fees')
 GROUP BY is_voided, sales_category
@@ -332,7 +334,7 @@ SELECT business_date, order_id, item_id, item_name, item_key,
        quantity, pre_tax_amount, total_amount,
        menu_group_raw, menu_group, is_modifier, is_voided
 FROM analytics.v_sale_line
-WHERE venue = 'Example_Venue'
+WHERE venue = 'Bay_Horse_Tavern'
   AND business_date = DATE '2026-11-17'
   AND is_modifier
 ORDER BY line_number

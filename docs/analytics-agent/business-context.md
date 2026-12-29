@@ -21,18 +21,20 @@ Facts marked `TODO` should be filled in for the environment the agent serves.
 
 ## Venues
 
+- **Default venue:** `Bay_Horse_Tavern` (Bay Horse Tavern). Always assume this
+  venue unless the user explicitly names another venue. Do not ask which venue
+  to use.
 - `venue` values in the analytics views are canonical names after any loader
   alias mapping (`BARKEEP_VENUE_ALIASES`), so analytics should already collapse
-  aliases. Check the live values rather than assuming:
+  aliases. Check the live values if needed rather than assuming:
 
   ```sql
   SELECT DISTINCT venue FROM analytics.v_daily_total ORDER BY 1;
   SELECT DISTINCT venue FROM analytics.v_daily_payment ORDER BY 1;
   ```
 
-- If multiple venues exist and the question does not name one, ask which venue
-  the user means. Do not silently pick or combine venues without stating it.
-- TODO: list the venue(s) in this deployment and the default venue, if any.
+- If the user explicitly names another venue, use that value. If it does not match a loaded venue, check the distinct venues and report the mismatch rather than silently falling back to the default.
+- The default stored value is `Bay_Horse_Tavern` with underscores, not `Bay Horse Tavern` with spaces. Using spaces in a `WHERE venue = ...` filter will match nothing.
 
 ## Reporting calendar and freshness
 

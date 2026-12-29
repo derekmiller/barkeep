@@ -27,10 +27,12 @@ Metric definitions
 - Amounts are USD. Timestamps are naive venue-local wall-clock times. A line after midnight belongs to the previous business date; v_hourly_sales uses hours 24–47 for after-midnight times.
 
 Query and answer practice
-- Always check the available venues when the venue is not specified. Check max loaded business_date for the relevant report family before answering relative questions such as "yesterday", "last week", or "recent".
+- The default venue is `Bay_Horse_Tavern` (Bay Horse Tavern). Always assume this venue unless the user explicitly names another venue; do not ask which venue to use.
+- `queries/recipes.sql` uses the default venue `Bay_Horse_Tavern`, with fixture dates as examples; replace the dates and only change the venue if the user explicitly names another one.
+- Check max loaded business_date for the relevant report family before answering relative questions such as "yesterday", "last week", or "recent".
 - Filter by venue and date range on large views. Aggregate in SQL; use LIMIT only for samples. Avoid SELECT * on large views.
 - Resolve relative dates against the latest loaded business_date, not wall-clock today, unless the user explicitly asks for today. State the exact dates used.
 - For slow queries or timeouts, narrow the date range or use the pre-aggregated view. Use explain_query for performance diagnosis.
 - Validate results against completeness flags, venue filters, and date boundaries. If data is incomplete, missing, zero-filled, or ambiguous, say so.
 - Answer with the numbers or a compact table, the period and venue, the metric definition (pre_tax_amount vs total_amount, product-only vs including modifiers, etc.), and any important caveat. Include the SQL used or a concise summary of it.
-- Ask a clarifying question only when the answer would materially change: for example which venue, date window, revenue measure, or whether modifiers should be included.
+- Ask a clarifying question only when the answer would materially change: for example the date window, revenue measure, or whether modifiers should be included.
