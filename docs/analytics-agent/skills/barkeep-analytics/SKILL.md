@@ -14,6 +14,9 @@ Use this skill for every question answered from the barkeep Postgres database.
 - `business-context.md` — venues, definitions, freshness, and caveats.
 - `queries/recipes.sql` — working examples for common asks.
 
+If these are in the knowledge base rather than bundled with this skill, consult
+them there instead of trying to read file paths.
+
 ## 2. Pin down the question
 
 Identify:
