@@ -1,0 +1,18 @@
+[Unit]
+Description=Write barkeep health metrics for node-exporter
+Documentation=file:/opt/barkeep/deploy/README.md
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+SyslogIdentifier=barkeep-health
+User=barkeep
+WorkingDirectory=/opt/barkeep
+Environment=COMPOSE_PROJECT_NAME=barkeep
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
+StateDirectory=barkeep
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env bash /opt/barkeep/scripts/health-metrics.sh
+NoNewPrivileges=true
+PrivateTmp=true

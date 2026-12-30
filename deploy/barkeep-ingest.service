@@ -16,6 +16,9 @@ SyslogIdentifier=barkeep-ingest
 # own secrets/imap_password.
 User=barkeep
 WorkingDirectory=/opt/barkeep
+# Persist the last-run status files the health metrics collector reads.
+StateDirectory=barkeep
+StateDirectoryMode=0700
 
 # Pin the Compose project name. Renaming the checkout directory would otherwise
 # silently create a second project with its own empty database volume.
@@ -24,11 +27,17 @@ Environment=COMPOSE_PROJECT_NAME=barkeep
 # through env with an explicit search path (distros and snap disagree on where
 # it lives).
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
+# Fail before Compose with a clear message if a pull left the service unable to
+# read the checkout or execute scripts/compose.sh.
+ExecStartPre=/usr/bin/env bash /opt/barkeep/scripts/check-runtime-permissions.sh
 # Go through the wrapper so this unit and the documented commands resolve the
 # same stack: compose.yaml plus the override that attaches `db` to
 # `barkeep_data`. One definition of "the production stack" is cheaper to keep
 # correct than two.
 ExecStart=/opt/barkeep/scripts/compose.sh --profile ingest run --rm ingest
+# Record both success and failure for the health metrics collector. The leading
+# '-' keeps an instrumentation failure from masking the real service result.
+ExecStopPost=-/usr/bin/env bash /opt/barkeep/scripts/record-service-status.sh ingest
 
 # Transient network or registry failures are worth retrying; the poller exits 1
 # for both a failed attachment and an unreachable host, and is idempotent via
