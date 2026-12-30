@@ -589,6 +589,13 @@ failures before Python starts — including a `203/EXEC` — are still visible. 
 units also check permissions in `ExecStartPre=` so a broken checkout fails with
 a clear message before Compose runs.
 
+`barkeep_ingest_report_overdue` expects the previous calendar day's business
+date after `BARKEEP_REPORT_CUTOFF` (default `09:30`, host-local time; configurable
+in `barkeep-health.service`). Before the cutoff it is `0`; after it, a missing
+or older newest report makes it `1` and the homelab `BarkeepReportNotArrived`
+warning fires. It reports `NaN` when the database is unavailable so that outage
+is alerted by `BarkeepDbUnhealthy` instead.
+
 ## 10. Dependency updates
 
 Pinned versions are bumped by pull request, not by a program on the host.

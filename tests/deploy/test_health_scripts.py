@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -153,14 +155,16 @@ def test_health_metrics_writes_expected_prometheus_text(tmp_path: Path) -> None:
     assert "barkeep_health_last_run_timestamp_seconds " in prom
 
 
-def _fake_health_env(tmp_path: Path, *, db_state: str = "healthy") -> tuple[dict[str, str], Path]:
+def _fake_health_env(
+    tmp_path: Path, *, db_state: str = "healthy", fake_now: str | None = None
+) -> tuple[dict[str, str], Path]:
     repo = _make_repo(tmp_path)
     (repo / "scripts" / "check-runtime-permissions.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
     (repo / "scripts" / "compose.sh").write_text(
         "#!/usr/bin/env bash\n"
         'case " $* " in\n'
         '  *" ps -q db "*) echo db-container-id ;;\n'
-        '  *" exec -T db "*) echo 2026-12-28 ;;\n'
+        '  *" exec -T db "*) echo "${FAKE_NEWEST-2026-12-28}" ;;\n'
         "  *) exit 0 ;;\n"
         "esac\n"
     )
@@ -174,6 +178,20 @@ def _fake_health_env(tmp_path: Path, *, db_state: str = "healthy") -> tuple[dict
     docker = bin_dir / "docker"
     docker.write_text(f"#!/usr/bin/env bash\necho {db_state}\n")
     docker.chmod(0o755)
+    if fake_now is not None:
+        now_epoch = int(time.mktime(time.strptime(fake_now, "%Y-%m-%d %H:%M")))
+        real_date = shutil.which("date")
+        assert real_date is not None
+        fake_date = bin_dir / "date"
+        fake_date.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "+%s" ]]; then\n'
+            f"  echo {now_epoch}\n"
+            "  exit 0\n"
+            "fi\n"
+            f'exec "{real_date}" "$@"\n'
+        )
+        fake_date.chmod(0o755)
 
     out_dir = tmp_path / "textfile"
     env = {
@@ -204,3 +222,41 @@ def test_health_metrics_uses_nan_when_database_is_unhealthy(tmp_path: Path) -> N
     prom = (out_dir / "barkeep.prom").read_text()
     assert "barkeep_db_healthy 0" in prom
     assert "barkeep_ingest_newest_business_date_timestamp_seconds NaN" in prom
+    assert "barkeep_ingest_report_overdue NaN" in prom
+
+
+def _overdue_prom(
+    tmp_path: Path, *, fake_now: str, newest: str, db_state: str = "healthy"
+) -> str:
+    env, out_dir = _fake_health_env(tmp_path, db_state=db_state, fake_now=fake_now)
+    env["FAKE_NEWEST"] = newest
+    result = _run(["bash", str(SCRIPTS / "health-metrics.sh")], env)
+    assert result.returncode == 0, result.stderr
+    return (out_dir / "barkeep.prom").read_text()
+
+
+def test_report_not_overdue_before_cutoff_even_with_old_data(tmp_path: Path) -> None:
+    prom = _overdue_prom(tmp_path, fake_now="2026-12-29 08:00", newest="2026-12-27")
+    assert "barkeep_ingest_report_overdue 0" in prom
+
+
+def test_report_not_overdue_at_cutoff_with_expected_business_date(tmp_path: Path) -> None:
+    prom = _overdue_prom(tmp_path, fake_now="2026-12-29 09:30", newest="2026-12-28")
+    assert "barkeep_ingest_report_overdue 0" in prom
+    expected_epoch = int(time.mktime(time.strptime("2026-12-28 00:00", "%Y-%m-%d %H:%M")))
+    assert (
+        f"barkeep_ingest_expected_business_date_timestamp_seconds {expected_epoch}" in prom
+    )
+
+
+def test_report_overdue_after_cutoff_when_yesterdays_report_is_missing(
+    tmp_path: Path,
+) -> None:
+    prom = _overdue_prom(tmp_path, fake_now="2026-12-29 09:30", newest="2026-12-27")
+    assert "barkeep_ingest_report_overdue 1" in prom
+
+
+def test_report_overdue_after_cutoff_when_no_reports_are_loaded(tmp_path: Path) -> None:
+    prom = _overdue_prom(tmp_path, fake_now="2026-12-29 09:31", newest="")
+    assert "barkeep_ingest_newest_business_date_timestamp_seconds 0" in prom
+    assert "barkeep_ingest_report_overdue 1" in prom

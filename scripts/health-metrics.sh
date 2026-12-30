@@ -10,6 +10,17 @@ state_dir="${BARKEEP_STATE_DIR:-/var/lib/barkeep}/status"
 backup_dir="${BARKEEP_BACKUP_DIR:-/var/lib/barkeep-backup}"
 out_dir="${STATUS_TEXTFILE_DIR:-/var/lib/node-exporter/textfile}"
 out_file="$out_dir/barkeep.prom"
+report_cutoff="${BARKEEP_REPORT_CUTOFF:-09:30}"
+report_lag_days="${BARKEEP_REPORT_LAG_DAYS:-1}"
+
+if [[ ! "$report_cutoff" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    printf 'health-metrics: invalid BARKEEP_REPORT_CUTOFF (expected HH:MM): %s\n' "$report_cutoff" >&2
+    exit 2
+fi
+if [[ ! "$report_lag_days" =~ ^[0-9]+$ ]]; then
+    printf 'health-metrics: invalid BARKEEP_REPORT_LAG_DAYS (expected non-negative integer): %s\n' "$report_lag_days" >&2
+    exit 2
+fi
 
 now=$(date +%s)
 
@@ -86,6 +97,25 @@ if [[ "$db_healthy" == "1" ]]; then
     fi
 fi
 
+# The daily report arrives in the morning for the previous business day. After
+# the cutoff, flag it as overdue when the newest loaded sales date is older than
+# expected. Before the cutoff it is not yet due. Unknown DB state stays NaN so
+# BarkeepDbUnhealthy is the alert, not a misleading "report not arrived".
+today_date=$(date -d "@$now" +%F)
+expected_business_date=$(date -d "$today_date - $report_lag_days days" +%F)
+expected_business_date_epoch=$(date -d "$expected_business_date" +%s)
+now_hhmm=$(date -d "@$now" +%H%M)
+cutoff_hhmm="${report_cutoff/:/}"
+report_overdue="NaN"
+if [[ "$db_healthy" == "1" && "$newest_business_date_epoch" != "NaN" ]]; then
+    if (( 10#$now_hhmm >= 10#$cutoff_hhmm )) &&
+        (( newest_business_date_epoch < expected_business_date_epoch )); then
+        report_overdue=1
+    else
+        report_overdue=0
+    fi
+fi
+
 backup_size=0
 if [[ -d "$backup_dir" ]]; then
     backup_size=$(find "$backup_dir" -maxdepth 1 -type f -name '*.sql.gz' \
@@ -154,6 +184,14 @@ trap 'rm -rf "$workdir"' EXIT
     printf '# HELP barkeep_ingest_newest_business_date_timestamp_seconds Midnight timestamp of the newest loaded sales report.\n'
     printf '# TYPE barkeep_ingest_newest_business_date_timestamp_seconds gauge\n'
     printf 'barkeep_ingest_newest_business_date_timestamp_seconds %s\n' "$newest_business_date_epoch"
+
+    printf '# HELP barkeep_ingest_expected_business_date_timestamp_seconds Midnight timestamp of the expected newest sales business date.\n'
+    printf '# TYPE barkeep_ingest_expected_business_date_timestamp_seconds gauge\n'
+    printf 'barkeep_ingest_expected_business_date_timestamp_seconds %s\n' "$expected_business_date_epoch"
+
+    printf '# HELP barkeep_ingest_report_overdue 1 after the daily cutoff if the expected business date is not loaded, else 0; NaN if database state is unknown.\n'
+    printf '# TYPE barkeep_ingest_report_overdue gauge\n'
+    printf 'barkeep_ingest_report_overdue %s\n' "$report_overdue"
 
     printf '# HELP barkeep_backup_size_bytes Size of the newest backup dump, or 0 if none exists.\n'
     printf '# TYPE barkeep_backup_size_bytes gauge\n'
