@@ -31,10 +31,6 @@ read_timestamp() {
     fi
 }
 
-last_run_timestamp() {
-    read_timestamp "$state_dir/$1.last"
-}
-
 last_run_success() {
     local value
     value=$(read_field "$state_dir/$1.last" service_result || true)
@@ -43,10 +39,6 @@ last_run_success() {
     else
         printf '0'
     fi
-}
-
-last_success_timestamp() {
-    read_timestamp "$state_dir/$1.last_success"
 }
 
 unit_failed() {
@@ -74,13 +66,23 @@ if [[ -n "$db_id" ]]; then
     fi
 fi
 
-newest_business_date_epoch=0
+# NaN means unknown (database unavailable or query failed), so the stale-data
+# alert cannot fire as a misleading secondary symptom of BarkeepDbUnhealthy.
+# A healthy database with no reports yet is a real 0 and does count as stale.
+newest_business_date_epoch="NaN"
 if [[ "$db_healthy" == "1" ]]; then
-    newest=$(bash "$repo_dir/scripts/compose.sh" exec -T db sh -c \
+    if newest=$(bash "$repo_dir/scripts/compose.sh" exec -T db sh -c \
         'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT max(business_date) FROM core.report"' \
-        2>/dev/null | tr -d '[:space:]' || true)
-    if [[ "$newest" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-        newest_business_date_epoch=$(date -d "$newest" +%s 2>/dev/null || printf '0')
+        2>/dev/null); then
+        newest=$(printf '%s' "$newest" | tr -d '[:space:]')
+        if [[ -z "$newest" ]]; then
+            newest_business_date_epoch=0
+        elif [[ "$newest" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            epoch=$(date -d "$newest" +%s 2>/dev/null || true)
+            if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+                newest_business_date_epoch=$epoch
+            fi
+        fi
     fi
 fi
 
@@ -93,12 +95,27 @@ if [[ -d "$backup_dir" ]]; then
     fi
 fi
 
-ingest_last=$(last_run_timestamp ingest)
-ingest_success=$(last_success_timestamp ingest)
-ingest_last_ok=$(last_run_success ingest)
-backup_last=$(last_run_timestamp backup)
-backup_success=$(last_success_timestamp backup)
-backup_last_ok=$(last_run_success backup)
+# Emit service status only once the corresponding status file exists. Before
+# the first run there is no recorded success, which must not look like "missed
+# for 26 hours"; ExecStopPost creates these files from the first attempt on.
+run_ts_lines=()
+run_success_lines=()
+success_lines=()
+for service in ingest backup; do
+    last_file="$state_dir/$service.last"
+    if [[ -f "$last_file" ]]; then
+        run_ts_lines+=("barkeep_service_last_run_timestamp_seconds{service=\"$service\"} $(read_timestamp "$last_file")")
+        run_success_lines+=("barkeep_service_last_run_success{service=\"$service\"} $(last_run_success "$service")")
+    fi
+    success_file="$state_dir/$service.last_success"
+    if [[ -f "$success_file" ]]; then
+        success_ts=$(read_timestamp "$success_file")
+        if [[ "$success_ts" != "0" ]]; then
+            success_lines+=("barkeep_service_last_success_timestamp_seconds{service=\"$service\"} $success_ts")
+        fi
+    fi
+done
+
 ingest_failed=$(unit_failed barkeep-ingest.service)
 backup_failed=$(unit_failed barkeep-backup.service)
 permissions=$(permissions_ok)
@@ -118,18 +135,21 @@ trap 'rm -rf "$workdir"' EXIT
 
     printf '# HELP barkeep_service_last_run_timestamp_seconds Unix time of the last service attempt.\n'
     printf '# TYPE barkeep_service_last_run_timestamp_seconds gauge\n'
-    printf 'barkeep_service_last_run_timestamp_seconds{service="ingest"} %s\n' "$ingest_last"
-    printf 'barkeep_service_last_run_timestamp_seconds{service="backup"} %s\n' "$backup_last"
+    for line in "${run_ts_lines[@]}"; do
+        printf '%s\n' "$line"
+    done
 
     printf '# HELP barkeep_service_last_run_success 1 if the last service run succeeded, else 0.\n'
     printf '# TYPE barkeep_service_last_run_success gauge\n'
-    printf 'barkeep_service_last_run_success{service="ingest"} %s\n' "$ingest_last_ok"
-    printf 'barkeep_service_last_run_success{service="backup"} %s\n' "$backup_last_ok"
+    for line in "${run_success_lines[@]}"; do
+        printf '%s\n' "$line"
+    done
 
     printf '# HELP barkeep_service_last_success_timestamp_seconds Unix time of the last successful service run.\n'
     printf '# TYPE barkeep_service_last_success_timestamp_seconds gauge\n'
-    printf 'barkeep_service_last_success_timestamp_seconds{service="ingest"} %s\n' "$ingest_success"
-    printf 'barkeep_service_last_success_timestamp_seconds{service="backup"} %s\n' "$backup_success"
+    for line in "${success_lines[@]}"; do
+        printf '%s\n' "$line"
+    done
 
     printf '# HELP barkeep_ingest_newest_business_date_timestamp_seconds Midnight timestamp of the newest loaded sales report.\n'
     printf '# TYPE barkeep_ingest_newest_business_date_timestamp_seconds gauge\n'
@@ -143,7 +163,7 @@ trap 'rm -rf "$workdir"' EXIT
     printf '# TYPE barkeep_permissions_ok gauge\n'
     printf 'barkeep_permissions_ok %s\n' "$permissions"
 
-    printf '# HELP barkeep_db_healthy 1 if the barkeep db container is running/healthy, else 0.\n'
+    printf '# HELP barkeep_db_healthy 1 if the barkeep db container is running and healthy, else 0.\n'
     printf '# TYPE barkeep_db_healthy gauge\n'
     printf 'barkeep_db_healthy %s\n' "$db_healthy"
 } >"$workdir/barkeep.prom"

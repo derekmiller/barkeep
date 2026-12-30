@@ -25,8 +25,16 @@ def _make_repo(root: Path) -> Path:
     (repo / "src" / "module.py").write_text("")
     (repo / "sql" / "001.sql").write_text("")
     (repo / "docs" / "README.md").write_text("")
-    (repo / "scripts" / "compose.sh").write_text("#!/usr/bin/env bash\n")
-    (repo / "scripts" / "compose.sh").chmod(0o755)
+    for script in (
+        "compose.sh",
+        "backup.sh",
+        "check-runtime-permissions.sh",
+        "record-service-status.sh",
+        "health-metrics.sh",
+    ):
+        path = repo / "scripts" / script
+        path.write_text("#!/usr/bin/env bash\n")
+        path.chmod(0o755)
     return repo
 
 
@@ -68,6 +76,11 @@ def test_check_runtime_permissions_catches_non_executable_script(tmp_path: Path)
     bad = _run(["bash", str(check)], {"BARKEEP_REPO_DIR": str(repo)})
     assert bad.returncode != 0
     assert "not executable" in bad.stderr
+
+    (repo / "scripts" / "compose.sh").unlink()
+    missing = _run(["bash", str(check)], {"BARKEEP_REPO_DIR": str(repo)})
+    assert missing.returncode != 0
+    assert "missing required file: scripts/compose.sh" in missing.stderr
 
 
 def test_health_metrics_writes_expected_prometheus_text(tmp_path: Path) -> None:
@@ -138,3 +151,56 @@ def test_health_metrics_writes_expected_prometheus_text(tmp_path: Path) -> None:
     assert "barkeep_permissions_ok 1" in prom
     assert "barkeep_db_healthy 1" in prom
     assert "barkeep_health_last_run_timestamp_seconds " in prom
+
+
+def _fake_health_env(tmp_path: Path, *, db_state: str = "healthy") -> tuple[dict[str, str], Path]:
+    repo = _make_repo(tmp_path)
+    (repo / "scripts" / "check-runtime-permissions.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (repo / "scripts" / "compose.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in\n'
+        '  *" ps -q db "*) echo db-container-id ;;\n'
+        '  *" exec -T db "*) echo 2026-12-28 ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    (repo / "scripts" / "compose.sh").chmod(0o755)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text("#!/usr/bin/env bash\nexit 1\n")
+    systemctl.chmod(0o755)
+    docker = bin_dir / "docker"
+    docker.write_text(f"#!/usr/bin/env bash\necho {db_state}\n")
+    docker.chmod(0o755)
+
+    out_dir = tmp_path / "textfile"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "BARKEEP_REPO_DIR": str(repo),
+        "BARKEEP_STATE_DIR": str(tmp_path / "state"),
+        "BARKEEP_BACKUP_DIR": str(tmp_path / "backups"),
+        "STATUS_TEXTFILE_DIR": str(out_dir),
+    }
+    return env, out_dir
+
+
+def test_health_metrics_omits_unrecorded_service_status(tmp_path: Path) -> None:
+    env, out_dir = _fake_health_env(tmp_path)
+    result = _run(["bash", str(SCRIPTS / "health-metrics.sh")], env)
+    assert result.returncode == 0, result.stderr
+    prom = (out_dir / "barkeep.prom").read_text()
+    assert "barkeep_service_last_run_success{" not in prom
+    assert "barkeep_service_last_run_timestamp_seconds{" not in prom
+    assert "barkeep_service_last_success_timestamp_seconds{" not in prom
+    assert "barkeep_ingest_newest_business_date_timestamp_seconds 0" not in prom
+
+
+def test_health_metrics_uses_nan_when_database_is_unhealthy(tmp_path: Path) -> None:
+    env, out_dir = _fake_health_env(tmp_path, db_state="unhealthy")
+    result = _run(["bash", str(SCRIPTS / "health-metrics.sh")], env)
+    assert result.returncode == 0, result.stderr
+    prom = (out_dir / "barkeep.prom").read_text()
+    assert "barkeep_db_healthy 0" in prom
+    assert "barkeep_ingest_newest_business_date_timestamp_seconds NaN" in prom

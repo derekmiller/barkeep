@@ -376,6 +376,11 @@ sudo systemctl enable --now barkeep-ingest.timer barkeep-backup.timer \
 systemctl list-timers 'barkeep-*'
 ```
 
+The dry-run starts above also seed `/var/lib/barkeep/status/*.last_success`,
+which the health alerts read. Run ingest and backup once after installing the
+updated units (or rely on the dry-run starts) before relying on missed-run
+alerts.
+
 Ingest fires daily at 07:30 host time (catch-up after downtime via `Persistent`),
 backup at 03:30 with a randomised delay. `OnCalendar` is local time; add
 `TimeZone=` to a timer if the host runs UTC and you schedule in local time. The

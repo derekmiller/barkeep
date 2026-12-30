@@ -23,6 +23,11 @@ required_files=(
     pyproject.toml
     compose.yaml
     deploy/compose.n8n.lan.yaml
+    scripts/compose.sh
+    scripts/backup.sh
+    scripts/check-runtime-permissions.sh
+    scripts/record-service-status.sh
+    scripts/health-metrics.sh
 )
 if [[ -f "$repo_dir/.env" ]]; then
     required_files+=(.env)
