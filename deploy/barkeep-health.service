@@ -1,0 +1,22 @@
+[Unit]
+Description=Write barkeep health metrics for node-exporter
+Documentation=file:/opt/barkeep/deploy/README.md
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+SyslogIdentifier=barkeep-health
+User=barkeep
+WorkingDirectory=/opt/barkeep
+Environment=COMPOSE_PROJECT_NAME=barkeep
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
+# Expected daily report: previous calendar day's business date, due by 09:30
+# host-local time. The ingest timer runs at 07:30, well before this cutoff.
+Environment=BARKEEP_REPORT_LAG_DAYS=1
+Environment=BARKEEP_REPORT_CUTOFF=09:30
+StateDirectory=barkeep
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env bash /opt/barkeep/scripts/health-metrics.sh
+NoNewPrivileges=true
+PrivateTmp=true

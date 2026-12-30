@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect barkeep health metrics every minute
+Documentation=file:/opt/barkeep/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Unit=barkeep-health.service
+
+[Install]
+WantedBy=timers.target

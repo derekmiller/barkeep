@@ -333,13 +333,23 @@ read-only and silently accepts nothing.
 
 ## 5. Timers
 
-Four units: the ingest and backup services, each with a daily timer.
+Six units: the ingest, backup, and health services, with a timer for each. The
+health timer writes Prometheus metrics every minute for the monitoring stack in
+`derekmiller/homelab`; see [Monitoring](#monitoring).
 
 ```bash
 sudo cp deploy/barkeep-ingest.service deploy/barkeep-ingest.timer \
         deploy/barkeep-backup.service deploy/barkeep-backup.timer \
+        deploy/barkeep-health.service deploy/barkeep-health.timer \
         /etc/systemd/system/
 sudo systemctl daemon-reload
+```
+
+Before enabling the health timer, create the textfile directory the homelab
+`node-exporter` container mounts read-only:
+
+```bash
+sudo install -d -o barkeep -g barkeep -m 0755 /var/lib/node-exporter/textfile
 ```
 
 Dry-run both before trusting the schedule:
@@ -361,9 +371,15 @@ a file; `error:` is a single line for a configuration or connection problem.
 Then enable:
 
 ```bash
-sudo systemctl enable --now barkeep-ingest.timer barkeep-backup.timer
+sudo systemctl enable --now barkeep-ingest.timer barkeep-backup.timer \
+  barkeep-health.timer
 systemctl list-timers 'barkeep-*'
 ```
+
+The dry-run starts above also seed `/var/lib/barkeep/status/*.last_success`,
+which the health alerts read. Run ingest and backup once after installing the
+updated units (or rely on the dry-run starts) before relying on missed-run
+alerts.
 
 Ingest fires daily at 07:30 host time (catch-up after downtime via `Persistent`),
 backup at 03:30 with a randomised delay. `OnCalendar` is local time; add
@@ -542,6 +558,8 @@ password once, out of band:
 
 | Symptom | Likely cause |
 |---|---|
+| `Failed to execute /opt/barkeep/scripts/compose.sh: Permission denied` / `status=203/EXEC` | a `git pull` under a restrictive umask left a script mode 700 or a Compose file mode 600 owned by another user. Fix with `chmod 755 scripts/*.sh`, `chmod a+r deploy/*.yaml`, and confirm as `barkeep` with `scripts/check-runtime-permissions.sh` |
+| `permission check failed` from ExecStartPre or `barkeep_permissions_ok 0` | the same readable/executable check; the message names the path and the fix is ownership/mode, not a code change |
 | `error: cannot connect to IMAP host` | host DNS or egress: `getent hosts imap.gmail.com` on the host |
 | `error: missing IMAP configuration: SENDER` | `IMAP_SENDER` empty in `.env` |
 | `error: cannot read secret file …` or `Permission denied` for `secrets/imap_password` | the container reads the bind-mounted file as UID **10001**, so the host owner and mode are what matter: file `10001:10001` `400`. `barkeep` does not read it and `chgrp barkeep` `640` cannot work |
@@ -556,6 +574,27 @@ password once, out of band:
 | `No migrations to apply` right after a pull adds one | the image predates the pull; rebuild with `./scripts/compose.sh --profile ingest build`, then `run --rm migrate`. The migrate command prints how many SQL files the image checked |
 | `No services to build` | `build` ran without `--profile ingest`; Compose skips profile-gated services |
 | Days doubled under two venues | `BARKEEP_VENUE_ALIASES` missing from the host `.env` |
+| No barkeep alerts firing | check `barkeep-health.timer`, `/var/lib/node-exporter/textfile/barkeep.prom`, and the homelab `node-exporter` textfile mount |
+
+## 9.1 Monitoring
+
+`barkeep-health.timer` runs every minute as `barkeep` and writes
+`/var/lib/node-exporter/textfile/barkeep.prom` with service failure, last
+success, data freshness, backup size, permission, and database health metrics.
+The homelab `node-exporter` container reads that directory through its textfile
+collector; Prometheus rules there alert to ntfy through Alertmanager.
+
+Ingest and backup record their last result from systemd's `ExecStopPost=`, so
+failures before Python starts — including a `203/EXEC` — are still visible. The
+units also check permissions in `ExecStartPre=` so a broken checkout fails with
+a clear message before Compose runs.
+
+`barkeep_ingest_report_overdue` expects the previous calendar day's business
+date after `BARKEEP_REPORT_CUTOFF` (default `09:30`, host-local time; configurable
+in `barkeep-health.service`). Before the cutoff it is `0`; after it, a missing
+or older newest report makes it `1` and the homelab `BarkeepReportNotArrived`
+warning fires. It reports `NaN` when the database is unavailable so that outage
+is alerted by `BarkeepDbUnhealthy` instead.
 
 ## 10. Dependency updates
 
